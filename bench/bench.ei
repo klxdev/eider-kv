@@ -1,6 +1,6 @@
 // bench: times of the store's operations on this machine. Not part of the tests.
 //
-//   scripts/ei build bench/bench.ei -o target/bench && target/bench [dir]
+//   eider eiderc build bench/bench.ei -o target/bench && target/bench [dir]
 //
 // (`build` optimizes; `run` does not.) The store goes into `dir` (default target/bench-data,
 // emptied first and removed at the end). Keys are 16 bytes, values 100 bytes.

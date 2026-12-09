@@ -1,5 +1,5 @@
-//! The examples of README.md, as they are printed there (scripts in the README's
-//! "Developing" section say how they are kept the same), run on a store under target/.
+//! The examples of README.md: each code block there is a part of this file, character for
+//! character. Run on a store under target/.
 
 import std.fs
 import kv

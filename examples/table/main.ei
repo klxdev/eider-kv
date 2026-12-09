@@ -1,6 +1,6 @@
 // table: run the example (table.ei) on a store in a directory.
 //
-//   scripts/ei run examples/table/main.ei [dir]   (default target/table-example; emptied first)
+//   eider eiderc run examples/table/main.ei [dir]   (default target/table-example; emptied first)
 
 import std.env
 import std.fs
