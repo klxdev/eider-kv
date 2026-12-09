@@ -1,0 +1,29 @@
+a batch of 25 items is one write: every item has version 1
+two more writes: versions 2 and 3
+order 7 of alice: new (version 1)
+put if the version is still 1: done, the item's version is now 4
+put if the version is still 1: refused, the version is 4
+put if absent: refused, the item exists with version 4
+put if absent of order 25: done, version 5
+orders 5 to 8 of alice: 4 items
+  customer#alice / order#0005 = new (version 1)
+  customer#alice / order#0006 = new (version 1)
+  customer#alice / order#0007 = paid (version 4)
+  customer#alice / order#0008 = new (version 1)
+the last 3 orders of alice: 3 items
+  customer#alice / order#0025 = new (version 5)
+  customer#alice / order#0024 = new (version 1)
+  customer#alice / order#0023 = new (version 1)
+everything of bob: 2 items
+  customer#bob / order#0001 = new (version 3)
+  customer#bob / profile = Bob, 0 open orders (version 2)
+the partition of alice in pages of 10: 3 pages, 26 items
+the move is one write: version 6
+the second move: operation 1 is refused (the key's version is 0)
+nothing of the refused batch was written: true
+everything of bob: 3 items
+  customer#bob / order#0001 = new (version 3)
+  customer#bob / order#0003 = new (version 6)
+  customer#bob / profile = Bob, 2 open orders (version 6)
+the snapshot still has 3 items of bob, the store 2
+opened again: 27 items, sequence 7

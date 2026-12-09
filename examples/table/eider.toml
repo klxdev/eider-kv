@@ -1,0 +1,12 @@
+[package]
+name = "table"
+version = "0.1.0"
+eider = "0.10"
+main = "main.ei"
+description = "An example: state shaped like a DynamoDB table (partition key, sort key, item versions, conditional writes, queries, transactions) in eider-kv"
+
+# this repository's package (an example isn't published, so a path is fine): files and
+# fsync, descriptor reads and writes, the clock of the Every(ms) sync option
+[deps.kv]
+path = "../.."
+uses = ["clock", "fs", "io"]

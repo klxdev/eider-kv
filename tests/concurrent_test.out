@@ -1,0 +1,10 @@
+failed writes: 0
+rules broken in the readers' views: 0
+the readers read: true
+the counter after 4 x 150 increments: 600
+every increment retried on a conflict and none was lost: true
+all 20 groups are whole: true
+entries: 101, sequence: 1200
+compacted while it ran: true, failed compactions: 0
+check: true
+after a reopen: 101 entries, counter 600, check true

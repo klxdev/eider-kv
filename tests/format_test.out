@@ -1,0 +1,33 @@
+xxh64: empty true, a true, abc true, 39 bytes true
+xxh64: lengths 0 to 200, xor true, sum true
+xxh64: a part of a list true
+integers: 14 bytes, 65534 4294967294 18446744073709551614
+header: 64 bytes
+header: node size 4096, salt 123456789
+header: a flipped bit is refused at 64 of 64 bytes
+header: 63 bytes: the file is shorter than a header
+record: 18 bytes for a payload of 5
+record: the sum is the last 8 bytes true
+record: kind 3
+record at another offset: a record's checksum does not match
+record with another salt: a record's checksum does not match
+record cut by one byte: a record's length field does not match its pointer
+record of 12 bytes: a record is cut short
+record: a flipped bit is refused at 18 of 18 bytes
+leaf: 5 entries, 119 bytes, node_size agrees true
+leaf: lower/upper bound '':0/0 'a':0/0 'b':0/1 'c':1/1 'd':1/2 'da':2/2 'dd':2/3 'e':3/3 'f':3/4 'g':4/4 'h':4/5 'i':5/5
+leaf: entry 2 is dd, version 12, value dd
+leaf: entry 4 points at 1000, 500 bytes
+leaf: decode then encode gives the same bytes true
+leaf: empty, 0 entries, bounds 0/0
+branch: child for / last child below '':0/0 'a':0/0 'c':0/0 'd':1/0 'e':1/1 'h':2/1 'i':2/2 'm':3/2 'n':3/3 'zz':3/3 'zzz':3/3
+branch: child 3 is at 400, 50 bytes
+branch: decode then encode gives the same bytes true
+branch: one child, child for 'a' 0, for 'z' 0
+commit: 81 bytes
+commit: seq 7, root 640+333, count 12, live 4000, block 500, prev 300, durable 419
+commit: its sum is that of the block's sums and its own bytes true
+commit: the sum holds for another record in the block false
+commit: the sum holds at another offset false
+commit: records with one flipped bit that pass shape and sum: 0
+commit: 80 bytes are not a commit record

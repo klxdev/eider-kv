@@ -1,0 +1,123 @@
+-- get, put, delete
+get a in an empty store: absent
+put a: version 1
+put b: version 2
+get a: one (version 1)
+put a again: version 3
+get a: uno (version 3)
+version of a: version 3
+version of a missing key: version 0
+delete b: true
+delete b again: false
+get b: absent
+the sequence (a delete of a missing key writes nothing): version 4
+put the empty key: version 5
+get the empty key: empty key (version 5)
+put an empty value: version 6
+get e:  (version 6)
+entries: 3
+-- conditions
+put_if c Absent: version 7
+put_if c Absent again: kv: the condition of operation 0 does not hold (the key's version is 7)
+put_if c Exists: version 8
+put_if d Exists: kv: the condition of operation 0 does not hold (the key's version is 0)
+put_if c Version(current): version 9
+put_if c Version(the old one): kv: the condition of operation 0 does not hold (the key's version is 9)
+put_if d Version(0): version 10
+put_if d Version(0) again: kv: the condition of operation 0 does not hold (the key's version is 10)
+put_if d Any: version 11
+delete_if d Version(1): kv: the condition of operation 0 does not hold (the key's version is 11)
+delete_if d Version(current): true
+delete_if d Absent: false
+delete_if d Exists: kv: the condition of operation 0 does not hold (the key's version is 0)
+get c: 4 (version 9)
+-- batches
+a batch of 4 operations
+write: version 13
+p1, p2 and the sequence have one version: true
+get a: absent
+a batch whose third condition fails: kv: the condition of operation 2 does not hold (the key's version is 13)
+get q1 (not written): absent
+get p1 (not deleted): x (version 13)
+the sequence did not move: version 13
+a batch that changes nothing: version 13
+an empty batch: version 13
+a key twice: kv: a key is in the batch twice
+-- limits
+a key of 4096 bytes: version 14
+get it: v (version 14)
+delete it: true
+a key of 4097 bytes: kv: a key is longer than 4096 bytes
+get a key of 4097 bytes: absent
+a value of 4 MiB: version 16
+it reads back: true
+delete it: true
+a value of 4 MiB and a byte: kv: a value is longer than 4 MiB
+a batch of 1025 operations: kv: a batch has more than 1024 operations
+a batch of 20 MiB: kv: a batch's keys and values are more than 16 MiB
+check: 5 entries in 1 node(s), height 1
+close: true
+-- scans
+all: apple=ap apricot=ap banana=ba blueberry=bl cherry=ch cranberry=cr date=da fig=fi grape=gr
+all, reversed: grape=gr fig=fi date=da cranberry=cr cherry=ch blueberry=bl banana=ba apricot=ap apple=ap
+all, limit 3: apple=ap apricot=ap banana=ba
+all, reversed, limit 3: grape=gr fig=fi date=da
+all, limit 0:
+range banana..date: banana=ba blueberry=bl cherry=ch cranberry=cr
+range b..d, reversed: cranberry=cr cherry=ch blueberry=bl banana=ba
+range d..b (empty):
+range fig..fig (empty):
+from cranberry: cranberry=cr date=da fig=fi grape=gr
+from d, reversed, limit 2: grape=gr fig=fi
+prefix ap: apple=ap apricot=ap
+prefix b, reversed: blueberry=bl banana=ba
+prefix x:
+prefix (empty): apple=ap apricot=ap
+all, after cherry, limit 2: cranberry=cr date=da
+all, reversed, before cherry, limit 2: blueberry=bl banana=ba
+prefix b, after banana: blueberry=bl
+prefix z\xFF: 2 entries; prefix z\xFF\xFF: 1
+prefix \xFF: 1 entry
+-- cursors
+a cursor over prefix k: 300 entries, ascending: true
+a reversed cursor over k100..k200, limit 70: 70 entries, k199 down to k130
+a cursor opened before 300 deletes still gives 300 entries; the store has 0
+-- snapshots
+the store: a=changed c=3
+the snapshot: a=1 b=2
+the snapshot's a: 1 (version 1)
+the snapshot: 2 entries at sequence 2, version of c 0; the store: 2 entries at sequence 5
+compact: true
+the snapshot after a compaction: a=1 b=2
+the store after a compaction: a=changed c=3
+close: true
+the snapshot after close: a=1 b=2
+the store after close: kv: the store is closed
+-- open, close, reopen
+open without create, no directory: refused
+node_bytes 100: kv: node_bytes must be 256 to 16384
+a second open: kv: the store is open elsewhere (its LOCK file is held)
+close: true
+close again: kv: the store is closed
+put after close: kv: the store is closed
+scan after close: kv: the store is closed
+sync after close: kv: the store is closed
+compact after close: kv: the store is closed
+snapshot after close: kv: the store is closed
+reopened: 501 entries at sequence 2, same as before: true
+get k499: k000003493 (version 1)
+the long value reads back: true
+check: 501 entries, 5 nodes, 1 value record, height 2
+put with Never: version 3
+sync: true
+sync with nothing to sync: true
+-- compaction
+compact: true
+the file shrank: true; in use true; compactions 1; sequence unchanged true
+same entries and versions: true; check ok: true
+put after a compaction: version 24
+200 overwrites with compact_min_bytes 20000: compacted true, no failures true, the file is under 4 times what is in use true, check ok true
+counter: 199 (version 224)
+-- not a store
+a file of other bytes: kv: the file is damaged: the file does not start with the store's magic bytes
+a file of 7 bytes: opened as an empty store, 0 entries

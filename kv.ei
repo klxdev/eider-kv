@@ -701,11 +701,22 @@ fn commit(st: Store, inout w: Writer, ops: List[Op]) -> Result[Done, Error] uses
     let mut present: List[bool] = List.new()
     let mut changes: usize = 0
     for i in 0..ops.len() {
-        let cur = match tree.find(src, m.root, ops[i].key)? {
-            Some(h) => h.ver
-            None => 0
+        // an unconditional put needs no look at what is there
+        let blind = match ops[i].action {
+            Put(_) => match ops[i].expect {
+                Any => true
+                _ => false
+            }
+            _ => false
         }
-        if !holds(ops[i].expect, cur) { return Err(Conflict(i, cur)) }
+        let mut cur: u64 = 0
+        if !blind {
+            match tree.find(src, m.root, ops[i].key)? {
+                Some(h) => { cur = h.ver }
+                None => {}
+            }
+            if !holds(ops[i].expect, cur) { return Err(Conflict(i, cur)) }
+        }
         present.push(cur != 0)
         match ops[i].action {
             Put(_) => { changes += 1 }
@@ -747,7 +758,7 @@ fn commit(st: Store, inout w: Writer, ops: List[Op]) -> Result[Done, Error] uses
     let now = time.mono_ns()
     let due = match st.cfg.sync {
         Always => true
-        Every(ms) => now - w.last_sync >= ms * 1000000
+        Every(ms) => (now - w.last_sync) / 1000000 >= ms
         Never => false
     }
     if due {

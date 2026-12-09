@@ -1,0 +1,248 @@
+//! The file format's pieces: XXH64 against reference values, the header, records, nodes as
+//! bytes (searches, with a branch's first key out of order), and the commit record.
+
+import std.bytes
+import kv.format as f
+import kv.tests.util as util
+
+fn b(s: str) -> List[u8] { s.bytes() }
+
+fn sum(s: str) -> u64 {
+    let d = s.bytes()
+    f.xxh64(d, 0, d.len(), 0)
+}
+
+fn hashes() uses io {
+    // reference values of XXH64 (seed 0), from the reference implementation's test vectors
+    // and an independent implementation
+    let empty = sum("") == 17241709254077376921
+    let a = sum("a") == 15154266338359012955
+    let abc = sum("abc") == 4952883123889572249
+    let long = sum("Nobody inspects the spammish repetition") == 18144624926692707313
+    print("xxh64: empty {empty}, a {a}, abc {abc}, 39 bytes {long}")
+    // every length from 0 to 200 (all paths: the 32-byte loop, 8, 4 and 1 byte tails), each
+    // with its own seed
+    let mut x: u64 = 0
+    let mut s: u64 = 0
+    let top: usize = 201
+    for n in 0..top {
+        let mut d: List[u8] = List.new()
+        for i in 0..n { d.push(((i * 7 + 3) % 256) as u8) }
+        let h = f.xxh64(d, 0, n, (n as u64) *% 2654435761)
+        x = x ^ h
+        s = s +% h
+    }
+    let xor_ok = x == 6949846493959739083
+    let sum_ok = s == 8660679707871508143
+    print("xxh64: lengths 0 to 200, xor {xor_ok}, sum {sum_ok}")
+    // a part of a list is hashed like a list of its own
+    let whole = b("xxabcyy")
+    let part = f.xxh64(whole, 2, 5, 0) == sum("abc")
+    print("xxh64: a part of a list {part}")
+}
+
+fn integers() uses io {
+    let mut out: List[u8] = List.new()
+    f.put16(inout out, 65534)
+    f.put32(inout out, 4294967294)
+    f.put64(inout out, 18446744073709551614)
+    let n16 = f.get16(out, 0)
+    let n32 = f.get32(out, 2)
+    let n64 = f.get64(out, 6)
+    print("integers: {out.len()} bytes, {n16} {n32} {n64}")
+}
+
+fn header() uses io {
+    let h = f.encode_header(4096, 123456789)
+    print("header: {h.len()} bytes")
+    match f.decode_header(h) {
+        Ok(x) => print("header: node size {x.node_bytes}, salt {x.salt}")
+        Err(e) => print("header: {e}")
+    }
+    let mut bad = 0
+    for i in 0..h.len() {
+        let mut d = h.copy()
+        d[i] = d[i] ^ 1
+        match f.decode_header(d) {
+            Ok(_) => {}
+            Err(_) => { bad += 1 }
+        }
+    }
+    print("header: a flipped bit is refused at {bad} of {h.len()} bytes")
+    match f.decode_header(h.slice(0, 63)) {
+        Ok(_) => print("header: 63 bytes accepted")
+        Err(e) => print("header: 63 bytes: {e}")
+    }
+}
+
+fn records() uses io {
+    let mut out: List[u8] = List.new()
+    let s1 = f.seal(inout out, f.VALUE, b("hello"), 64, 99)
+    print("record: {out.len()} bytes for a payload of 5")
+    let stored = f.sum_of(out) == s1
+    print("record: the sum is the last 8 bytes {stored}")
+    match f.unseal(out, 64, 99) {
+        Ok(k) => print("record: kind {k}")
+        Err(e) => print("record: {e}")
+    }
+    match f.unseal(out, 65, 99) {
+        Ok(_) => print("record: accepted at another offset")
+        Err(e) => print("record at another offset: {e}")
+    }
+    match f.unseal(out, 64, 98) {
+        Ok(_) => print("record: accepted with another salt")
+        Err(e) => print("record with another salt: {e}")
+    }
+    match f.unseal(out.slice(0, 17), 64, 99) {
+        Ok(_) => print("record: accepted cut short")
+        Err(e) => print("record cut by one byte: {e}")
+    }
+    match f.unseal(out.slice(0, 12), 64, 99) {
+        Ok(_) => print("record: accepted cut short")
+        Err(e) => print("record of 12 bytes: {e}")
+    }
+    let mut bad = 0
+    for i in 0..out.len() {
+        let mut d = out.copy()
+        d[i] = d[i] ^ 128
+        match f.unseal(d, 64, 99) {
+            Ok(_) => {}
+            Err(_) => { bad += 1 }
+        }
+    }
+    print("record: a flipped bit is refused at {bad} of {out.len()} bytes")
+}
+
+fn sealed(n: f.Node) -> List[u8] {
+    let mut out: List[u8] = List.new()
+    let kind = if n.leaf { f.LEAF } else { f.BRANCH }
+    let s = f.seal(inout out, kind, f.encode(n), 0, 0)
+    out
+}
+
+fn leaves() uses io {
+    let mut n = f.empty_leaf()
+    let names = ["b", "d", "dd", "f"]
+    let mut v: u64 = 10
+    for name in names {
+        n.keys.push(b(name))
+        n.vers.push(v)
+        n.vals.push(f.Inline(b(name)))
+        v += 1
+    }
+    // one value that lives in a record of its own
+    n.keys.push(b("h"))
+    n.vers.push(77)
+    n.vals.push(f.Stored(f.Ptr(1000, 500)))
+    let rec = sealed(n)
+    let fits = f.node_size(n) == rec.len()
+    print("leaf: {f.count(rec)} entries, {rec.len()} bytes, node_size agrees {fits}")
+    let probes = ["", "a", "b", "c", "d", "da", "dd", "e", "f", "g", "h", "i"]
+    let mut line = String.from("leaf: lower/upper bound")
+    for p in probes {
+        let lo = f.lower_bound(rec, b(p))
+        let hi = f.upper_bound(rec, b(p))
+        line.append(" '{p}':{lo}/{hi}")
+    }
+    print(line)
+    let e = f.entry(rec, 2)
+    let key = util.text(f.key_at(rec, e))
+    let ver = f.leaf_version(rec, e)
+    match f.leaf_value(rec, e) {
+        f.Inline(x) => print("leaf: entry 2 is {key}, version {ver}, value {util.text(x)}")
+        _ => print("leaf: entry 2 has no inline value")
+    }
+    match f.leaf_value(rec, f.entry(rec, 4)) {
+        f.Stored(p) => print("leaf: entry 4 points at {p.off}, {p.len} bytes")
+        _ => print("leaf: entry 4 does not point at a record")
+    }
+    let back = f.decode(rec)
+    let again = bytes.eq(f.encode(back), f.encode(n))
+    print("leaf: decode then encode gives the same bytes {again}")
+    let none = sealed(f.empty_leaf())
+    let x = b("x")
+    print("leaf: empty, {f.count(none)} entries, bounds {f.lower_bound(none, x)}/{f.upper_bound(none, x)}")
+}
+
+fn branches() uses io {
+    // the first key is above the second on purpose: searches must not look at it
+    let mut n = f.empty_branch()
+    let names = ["zz", "d", "h", "m"]
+    let mut off: u64 = 100
+    for name in names {
+        n.keys.push(b(name))
+        n.kids.push(f.Ptr(off, 50))
+        off += 100
+    }
+    let rec = sealed(n)
+    let probes = ["", "a", "c", "d", "e", "h", "i", "m", "n", "zz", "zzz"]
+    let mut line = String.from("branch: child for / last child below")
+    for p in probes {
+        let c = f.child_for(rec, b(p))
+        let l = f.last_child_below(rec, b(p))
+        line.append(" '{p}':{c}/{l}")
+    }
+    print(line)
+    let p = f.branch_child(rec, f.entry(rec, 3))
+    print("branch: child 3 is at {p.off}, {p.len} bytes")
+    let back = f.decode(rec)
+    let again = bytes.eq(f.encode(back), f.encode(n))
+    print("branch: decode then encode gives the same bytes {again}")
+    let mut one = f.empty_branch()
+    one.keys.push(b("q"))
+    one.kids.push(f.Ptr(64, 20))
+    let r1 = sealed(one)
+    let a = b("a")
+    let z = b("z")
+    print("branch: one child, child for 'a' {f.child_for(r1, a)}, for 'z' {f.child_for(r1, z)}")
+}
+
+fn commits() uses io {
+    let c = f.Commit(7, f.Ptr(640, 333), 12, 4000, 500, 300, 419)
+    let mut sums: List[u8] = List.new()
+    f.put64(inout sums, 111)
+    f.put64(inout sums, 222)
+    let rec = f.encode_commit(c, sums, 973, 5)
+    print("commit: {rec.len()} bytes")
+    match f.decode_commit(rec) {
+        Some(d) => print("commit: seq {d.seq}, root {d.root.off}+{d.root.len}, count {d.count}, live {d.live}, block {d.block_start}, prev {d.prev}, durable {d.durable}")
+        None => print("commit: not decoded")
+    }
+    let right = f.commit_sum(rec, sums, 973, 5) == f.get64(rec, 65)
+    print("commit: its sum is that of the block's sums and its own bytes {right}")
+    let mut other: List[u8] = List.new()
+    f.put64(inout other, 111)
+    f.put64(inout other, 223)
+    let wrong = f.commit_sum(rec, other, 973, 5) == f.get64(rec, 65)
+    print("commit: the sum holds for another record in the block {wrong}")
+    let moved = f.commit_sum(rec, sums, 974, 5) == f.get64(rec, 65)
+    print("commit: the sum holds at another offset {moved}")
+    // a change in the payload does not change the shape (the sum catches it); a change of
+    // the kind, the length or the end mark does
+    let mut shaped = 0
+    for i in 0..rec.len() {
+        let mut d = rec.copy()
+        d[i] = d[i] ^ 4
+        match f.decode_commit(d) {
+            Some(_) => {
+                if f.commit_sum(d, sums, 973, 5) == f.get64(d, 65) { shaped += 1 }
+            }
+            None => {}
+        }
+    }
+    print("commit: records with one flipped bit that pass shape and sum: {shaped}")
+    match f.decode_commit(rec.slice(0, 80)) {
+        Some(_) => print("commit: 80 bytes decoded")
+        None => print("commit: 80 bytes are not a commit record")
+    }
+}
+
+fn main() uses io {
+    hashes()
+    integers()
+    header()
+    records()
+    leaves()
+    branches()
+    commits()
+}

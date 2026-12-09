@@ -1,0 +1,21 @@
+model-small-nodes: 2219 writes, 781 conflicts, 12000 gets, 3188 scans, 60 full comparisons, 10 compactions, 7 reopens
+  at the end 436 entries (most: 451), sequence 2140, tree height 4, 143 nodes, 191 value records
+  mismatches: 0
+model-small-nodes-no-cache: 1094 writes, 406 conflicts, 6000 gets, 1594 scans, 30 full comparisons, 5 compactions, 3 reopens
+  at the end 221 entries (most: 233), sequence 1058, tree height 4, 76 nodes, 97 value records
+  mismatches: 0
+model-default: 2222 writes, 778 conflicts, 12000 gets, 3188 scans, 60 full comparisons, 10 compactions, 7 reopens
+  at the end 2475 entries (most: 2479), sequence 2117, tree height 2, 80 nodes, 304 value records
+  mismatches: 0
+model-few-keys: 1569 writes, 431 conflicts, 8000 gets, 2125 scans, 40 full comparisons, 7 compactions, 5 reopens
+  at the end 6 entries (most: 12), sequence 1523, tree height 1, 1 nodes, 0 value records
+  mismatches: 0
+model-keys-moving-down: 2308 writes, 692 conflicts, 12000 gets, 3188 scans, 60 full comparisons, 10 compactions, 7 reopens
+  at the end 1051 entries (most: 1051), sequence 2178, tree height 4, 216 nodes, 470 value records
+  mismatches: 0
+model-keys-moving-up: 2347 writes, 653 conflicts, 12000 gets, 3188 scans, 60 full comparisons, 10 compactions, 7 reopens
+  at the end 1102 entries (most: 1104), sequence 2194, tree height 4, 234 nodes, 448 value records
+  mismatches: 0
+model-keys-moving-down-default: 1938 writes, 562 conflicts, 10000 gets, 2656 scans, 50 full comparisons, 8 compactions, 6 reopens
+  at the end 3324 entries (most: 3324), sequence 1721, tree height 2, 79 nodes, 446 value records
+  mismatches: 0

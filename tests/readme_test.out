@@ -1,0 +1,17 @@
+apple: 5 bytes, version 1
+not written: the version is 3, not 1
+versions 1, 2, 3; plum was there: true; 1 entry left
+none applied: operation 4 found version 0
+all five applied, as version 2
+none applied: operation 2 found version 2
+3 3 3 2, the highest key is b2
+a page of 2
+a page of 2
+a page of 1
+the cursor gave 2 entries
+the snapshot reads version 6, the store version 7
+4 tasks, 25 increments each, all fine: true; the count is 100
+3 items of the user, 2 of them orders
+the first: user#7 / order#0001
+sequence 1, 1 entries, the tree's records take 34 bytes
+checked: 1 entries in 1 nodes

@@ -1,0 +1,17 @@
+// table: run the example (table.ei) on a store in a directory.
+//
+//   scripts/ei run examples/table/main.ei [dir]   (default target/table-example; emptied first)
+
+import std.env
+import std.fs
+import table
+
+fn main() uses fs, io, clock {
+    let args = env.args()
+    let dir = if args.len() > 1 { args[1] } else { "target/table-example".bytes() }
+    let gone = fs.remove_all(dir)
+    match table.demo(dir) {
+        Ok(_) => {}
+        Err(e) => print("failed: {e}")
+    }
+}

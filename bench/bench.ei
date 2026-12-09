@@ -1,0 +1,168 @@
+// bench: times of the store's operations on this machine. Not part of the tests.
+//
+//   scripts/ei build bench/bench.ei -o target/bench && target/bench [dir]
+//
+// (`build` optimizes; `run` does not.) The store goes into `dir` (default target/bench-data,
+// emptied first and removed at the end). Keys are 16 bytes, values 100 bytes.
+
+import std.bytes
+import std.env
+import std.fs
+import std.task
+import std.time
+import kv
+import kv.tests.util as util
+
+fn open(dir: List[u8], sync: kv.Sync) -> kv.Store uses fs, io, clock {
+    let mut o = kv.options()
+    o.sync = sync
+    kv.open(dir, o).unwrap()
+}
+
+fn line(what: str, n: u64, t0: i64) uses io, clock {
+    let ns = time.mono_ns() - t0
+    let us = (ns as u64) / 1000
+    let per = if n > 0 { us * 100 / n } else { 0 }
+    let rate = if us > 0 { n * 1000000 / us } else { 0 }
+    print("{what}: {n} in {us / 1000} ms, {per / 100}.{per % 100 / 10}{per % 10} us each, {rate} per second")
+}
+
+
+fn main() uses fs, io, clock, threads {
+    let args = env.args()
+    let dir = if args.len() > 1 { args[1] } else { "target/bench-data".bytes() }
+    let gone = fs.remove_all(dir)
+    let mut r = util.rng(1)
+    let v = r.bytes(100)
+
+    // ---- writes, one key each, every write synced
+    let st = open(dir, kv.Always)
+    let n1: u64 = 2000
+    let mut t = time.mono_ns()
+    for i in 0..n1 { let s = st.put(util.key(r.below(1000000), 15), v).unwrap() }
+    line("put, random keys, sync Always", n1, t)
+    // ---- batches of 25, every batch synced
+    let n2: u64 = 400
+    t = time.mono_ns()
+    for i in 0..n2 {
+        let mut b = kv.batch()
+        let base = r.below(1000000)
+        let k: u64 = 25
+        for j in 0..k { b.put(util.key((base + j * 7919) % 1000000, 15), v) }
+        let s = st.write(b).unwrap()
+    }
+    line("batch of 25 puts, sync Always (batches)", n2, t)
+    let closed = st.close().unwrap()
+    let gone2 = fs.remove_all(dir)
+
+    // ---- the same without fsync, more of them
+    let st2 = open(dir, kv.Never)
+    let n3: u64 = 50000
+    t = time.mono_ns()
+    for i in 0..n3 { let s = st2.put(util.key(i, 15), v).unwrap() }
+    line("put, ascending keys, sync Never", n3, t)
+    let n4: u64 = 50000
+    t = time.mono_ns()
+    for i in 0..n4 { let s = st2.put(util.key(r.below(n3), 15), v).unwrap() }
+    line("put, random existing keys, sync Never", n4, t)
+    let n5: u64 = 2000
+    t = time.mono_ns()
+    for i in 0..n5 {
+        let mut b = kv.batch()
+        let k: u64 = 25
+        let base = r.below(n3)
+        for j in 0..k { b.put(util.key((base + j * 7919) % n3, 15), v) }
+        let s = st2.write(b).unwrap()
+    }
+    line("batch of 25 puts, sync Never (batches)", n5, t)
+    let n6: u64 = 20000
+    t = time.mono_ns()
+    let mut conflicts = 0
+    for i in 0..n6 {
+        let key = util.key(r.below(n3), 15)
+        let ver = st2.version(key).unwrap()
+        match st2.put_if(key, v, kv.Version(ver)) {
+            Ok(_) => {}
+            Err(_) => { conflicts += 1 }
+        }
+    }
+    line("read the version, then put_if on it, sync Never", n6, t)
+    let s1 = st2.stats().unwrap()
+    print("the file: {s1.file_bytes} bytes for {s1.entries} entries, {s1.live_bytes} in use, {s1.compactions} compactions so far")
+
+    // ---- reads
+    let n7: u64 = 100000
+    t = time.mono_ns()
+    let mut found: u64 = 0
+    for i in 0..n7 {
+        match st2.get(util.key(r.below(n3), 15)).unwrap() {
+            Some(_) => { found += 1 }
+            None => {}
+        }
+    }
+    line("get, random keys", n7, t)
+    t = time.mono_ns()
+    let everything = st2.scan(kv.all()).unwrap()
+    line("scan of everything (entries)", everything.len() as u64, t)
+    t = time.mono_ns()
+    let back = st2.scan(kv.all().reversed()).unwrap()
+    line("reverse scan of everything (entries)", back.len() as u64, t)
+    let n8: u64 = 20000
+    t = time.mono_ns()
+    let mut got: u64 = 0
+    for i in 0..n8 {
+        got += st2.scan(kv.from(util.key(r.below(n3), 15)).limit(25)).unwrap().len() as u64
+    }
+    line("scan of 25 entries from a random key (scans)", n8, t)
+
+    // ---- 4 threads reading while one writes
+    let readers: u64 = 4
+    let each: u64 = 50000
+    t = time.mono_ns()
+    let mut hs: List[Task[(u64, u64)]] = List.new()
+    for k in 0..readers {
+        let seed = 100 + k
+        hs.push(task.spawn_thread(|| -> (u64, u64) {
+            let begin = time.mono_ns()
+            let mut rr = util.rng(seed)
+            let mut f: u64 = 0
+            for i in 0..each {
+                match st2.get(util.key(rr.below(n3), 15)) {
+                    Ok(Some(_)) => { f += 1 }
+                    _ => {}
+                }
+            }
+            (f, ((time.mono_ns() - begin) / 1000) as u64)
+        }))
+    }
+    let n9: u64 = 20000
+    let tw = time.mono_ns()
+    for i in 0..n9 { let s = st2.put(util.key(r.below(n3), 15), v).unwrap() }
+    line("put, sync Never, while 4 threads read", n9, tw)
+    let mut all_found: u64 = 0
+    let mut slowest: u64 = 0
+    for h in hs {
+        let (f, us) = h.join()
+        all_found += f
+        if us > slowest { slowest = us }
+    }
+    print("get on 4 threads while one writes: {readers * each} in {slowest / 1000} ms (the slowest thread), {readers * each * 1000000 / slowest} per second together")
+
+    // ---- upkeep
+    let s2 = st2.stats().unwrap()
+    t = time.mono_ns()
+    let c = st2.compact().unwrap()
+    let s3 = st2.stats().unwrap()
+    line("compact (entries)", s3.entries, t)
+    print("the file: {s2.file_bytes} bytes before, {s3.file_bytes} after, {s2.compactions} automatic compactions before it")
+    t = time.mono_ns()
+    let rep = st2.check().unwrap()
+    line("check (entries)", rep.entries, t)
+    let closed2 = st2.close().unwrap()
+    t = time.mono_ns()
+    let st3 = open(dir, kv.Always)
+    print("open of the compacted file: {(time.mono_ns() - t) / 1000} us")
+    let closed3 = st3.close().unwrap()
+    let gone3 = fs.remove_all(dir)
+    print("found {found} of {n7}, {all_found} of {readers * each}; {got} entries in the short scans; {conflicts} conflicts")
+}

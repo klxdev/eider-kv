@@ -1,0 +1,9 @@
+partition 'ab': 61620001
+pair 'ab' 'cd': 616200016364
+partition 61 00 62: 6100ff620001
+pair '' '': 0001
+22 byte strings, 234256 pairs of keys compared
+order differs from the order of the pairs: 0
+split does not give the parts back: 0
+a partition prefix matches another partition's key: 0
+bytes that are not an encoded key, refused by split: 4 of 4

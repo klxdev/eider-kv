@@ -1,0 +1,144 @@
+//! table: state shaped like a DynamoDB table, kept in an eider-kv store.
+//!
+//! An item has a partition key, a sort key and a value. `kv.keys.pair` makes one store key
+//! of the two, so that the items of a partition are next to each other in sort-key order:
+//! a query of a partition is a prefix scan, a range of sort keys is a range scan. An item's
+//! version is the store's: the sequence number of the write that stored it. A conditional
+//! write names the version it expects (`kv.Version(v)`, `kv.Absent`, `kv.Exists`), and a
+//! transaction is a `kv.Batch`: up to `kv.MAX_BATCH_OPS` puts, deletes and checks that
+//! take effect together or not at all.
+
+import kv
+import kv.keys
+
+fn b(s: str) -> List[u8] { s.bytes() }
+
+fn text(d: List[u8]) -> String {
+    match String.from_bytes(d) {
+        Ok(s) => s
+        Err(_) => String.from("<bytes>")
+    }
+}
+
+/// "order#" and `n` in 4 digits: numbers as sort keys need a fixed width to sort by value.
+fn order(n: u64) -> List[u8] {
+    let mut out = b("order#")
+    out.push((48 + n / 1000 % 10) as u8)
+    out.push((48 + n / 100 % 10) as u8)
+    out.push((48 + n / 10 % 10) as u8)
+    out.push((48 + n % 10) as u8)
+    out
+}
+
+fn show(what: str, items: List[kv.Entry]) uses io {
+    print("{what}: {items.len()} items")
+    for it in items {
+        match keys.split(it.key) {
+            Some((pk, sk)) => print("  {text(pk)} / {text(sk)} = {text(it.value)} (version {it.version})")
+            None => print("  a key that is not a pair")
+        }
+    }
+}
+
+/// Runs the example on a store in `dir` (made empty first by the caller).
+pub fn demo(dir: List[u8]) -> Result[bool, kv.Error] uses fs, io, clock {
+    let st = kv.open(dir, kv.options())?
+    let alice = b("customer#alice")
+    let bob = b("customer#bob")
+
+    // ---- an atomic batch: a profile and 24 orders, 25 items in one write
+    let mut first = kv.batch()
+    first.put(keys.pair(alice, b("profile")), b("Alice, 0 open orders"))
+    let orders: u64 = 24
+    for n in 0..orders { first.put(keys.pair(alice, order(n + 1)), b("new")) }
+    let v1 = st.write(first)?
+    print("a batch of {first.len()} items is one write: every item has version {v1}")
+    let v2 = st.put(keys.pair(bob, b("profile")), b("Bob, 0 open orders"))?
+    let v3 = st.put(keys.pair(bob, order(1)), b("new"))?
+    print("two more writes: versions {v2} and {v3}")
+
+    // ---- get an item: its value and its version
+    let key = keys.pair(alice, order(7))
+    match st.get(key)? {
+        Some(it) => print("order 7 of alice: {text(it.value)} (version {it.version})")
+        None => print("order 7 of alice: absent")
+    }
+
+    // ---- a conditional put on the version that was read
+    let seen = st.version(key)?
+    let v4 = st.put_if(key, b("paid"), kv.Version(seen))?
+    print("put if the version is still {seen}: done, the item's version is now {v4}")
+    // a second writer that read the item before that update
+    match st.put_if(key, b("cancelled"), kv.Version(seen)) {
+        Ok(_) => print("the late update went through")
+        Err(kv.Conflict(_, now)) => print("put if the version is still {seen}: refused, the version is {now}")
+        Err(e) => return Err(e)
+    }
+    // create only if absent
+    match st.put_if(key, b("new"), kv.Absent) {
+        Ok(_) => print("created a second order 7")
+        Err(kv.Conflict(_, now)) => print("put if absent: refused, the item exists with version {now}")
+        Err(e) => return Err(e)
+    }
+    let v5 = st.put_if(keys.pair(alice, order(25)), b("new"), kv.Absent)?
+    print("put if absent of order 25: done, version {v5}")
+
+    // ---- queries within a partition
+    show("orders 5 to 8 of alice", st.scan(kv.range(keys.pair(alice, order(5)), keys.pair(alice, order(9))))?)
+    show("the last 3 orders of alice", st.scan(kv.prefix(keys.pair(alice, b("order#"))).reversed().limit(3))?)
+    show("everything of bob", st.scan(kv.prefix(keys.partition(bob)))?)
+    // pages of 10: the next page starts after the last key of the one before
+    let whole = kv.prefix(keys.partition(alice)).limit(10)
+    let mut page = st.scan(whole)?
+    let mut pages = 0
+    let mut total: usize = 0
+    while page.len() > 0 {
+        pages += 1
+        total += page.len()
+        page = st.scan(whole.after(page[page.len() - 1].key))?
+    }
+    print("the partition of alice in pages of 10: {pages} pages, {total} items")
+
+    // ---- a transaction: move order 3 from alice to bob, and count it in both profiles,
+    // on the condition that neither profile changed since it was read
+    let pa = keys.pair(alice, b("profile"))
+    let pb = keys.pair(bob, b("profile"))
+    let va = st.version(pa)?
+    let vb = st.version(pb)?
+    let mut move_it = kv.batch()
+    move_it.delete_if(keys.pair(alice, order(3)), kv.Exists)
+    move_it.put_if(keys.pair(bob, order(3)), b("new"), kv.Absent)
+    move_it.put_if(pa, b("Alice, 24 open orders"), kv.Version(va))
+    move_it.put_if(pb, b("Bob, 2 open orders"), kv.Version(vb))
+    let v6 = st.write(move_it)?
+    print("the move is one write: version {v6}")
+    // the same transaction again: its first condition fails, and nothing of it is applied
+    let before = st.sequence()?
+    let mut again = kv.batch()
+    again.put(keys.pair(bob, order(99)), b("new"))
+    again.delete_if(keys.pair(alice, order(3)), kv.Exists)
+    match st.write(again) {
+        Ok(_) => print("the second move went through")
+        Err(kv.Conflict(index, now)) => print("the second move: operation {index} is refused (the key's version is {now})")
+        Err(e) => return Err(e)
+    }
+    let unchanged = st.sequence()? == before
+    let no99 = match st.get(keys.pair(bob, order(99)))? {
+        Some(_) => false
+        None => true
+    }
+    print("nothing of the refused batch was written: {unchanged && no99}")
+    show("everything of bob", st.scan(kv.prefix(keys.partition(bob)))?)
+
+    // ---- a snapshot: reads of one moment, whatever is written meanwhile
+    let snap = st.snapshot()?
+    let gone = st.delete(keys.pair(bob, order(1)))?
+    print("the snapshot still has {snap.scan(kv.prefix(keys.partition(bob)))?.len()} items of bob, the store {st.scan(kv.prefix(keys.partition(bob)))?.len()}")
+
+    st.close()?
+    // ---- the state is on disk: open it again
+    let st2 = kv.open(dir, kv.options())?
+    print("opened again: {st2.len()?} items, sequence {st2.sequence()?}")
+    st2.close()?
+    Ok(true)
+}

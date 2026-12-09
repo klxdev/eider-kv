@@ -1,0 +1,190 @@
+//! The examples of README.md, as they are printed there (scripts in the README's
+//! "Developing" section say how they are kept the same), run on a store under target/.
+
+import std.fs
+import kv
+import kv.keys
+import kv.tests.util as util
+
+fn basics(dir: List[u8]) -> Result[bool, kv.Error] uses fs, io, clock {
+    let st = kv.open(dir, kv.options())?
+
+    let v1 = st.put("fruit/apple".bytes(), "green".bytes())?
+    let v2 = st.put("fruit/plum".bytes(), "blue".bytes())?
+    match st.get("fruit/apple".bytes())? {
+        Some(item) => print("apple: {item.value.len()} bytes, version {item.version}")
+        None => print("apple: absent")
+    }
+
+    // a write that depends on what was read: it goes through only if the item still has
+    // the version that was read
+    let seen = st.version("fruit/apple".bytes())?
+    let v3 = st.put_if("fruit/apple".bytes(), "red".bytes(), kv.Version(seen))?
+    match st.put_if("fruit/apple".bytes(), "brown".bytes(), kv.Version(seen)) {
+        Ok(_) => print("written")
+        Err(kv.Conflict(_, now)) => print("not written: the version is {now}, not {seen}")
+        Err(e) => return Err(e)
+    }
+
+    let was_there = st.delete("fruit/plum".bytes())?
+    print("versions {v1}, {v2}, {v3}; plum was there: {was_there}; {st.len()?} entry left")
+    st.close()?
+    Ok(true)
+}
+
+fn batches(st: kv.Store) -> Result[bool, kv.Error] uses fs, io, clock {
+    let mut b = kv.batch()
+    b.put("account/a".bytes(), "90".bytes())
+    b.put("account/b".bytes(), "110".bytes())
+    b.put_if("transfer/17".bytes(), "a to b, 10".bytes(), kv.Absent)
+    b.delete("pending/17".bytes())
+    b.check("config".bytes(), kv.Exists)
+    match st.write(b) {
+        Ok(version) => print("all five applied, as version {version}")
+        Err(kv.Conflict(index, now)) => print("none applied: operation {index} found version {now}")
+        Err(e) => return Err(e)
+    }
+    Ok(true)
+}
+
+fn scans(st: kv.Store) -> Result[bool, kv.Error] uses fs, io, clock {
+    for name in ["a1", "a2", "a3", "b1", "b2"] { let v = st.put(name.bytes(), "x".bytes())? }
+
+    let a = st.scan(kv.prefix("a".bytes()))?                          // a1 a2 a3
+    let some = st.scan(kv.range("a2".bytes(), "b2".bytes()))?         // a2 a3 b1
+    let tail = st.scan(kv.from("a3".bytes()))?                        // a3 b1 b2
+    let last2 = st.scan(kv.all().reversed().limit(2))?                // b2 b1
+    print("{a.len()} {some.len()} {tail.len()} {last2.len()}, the highest key is {util.text(last2[0].key)}")
+
+    // pages: the next one starts after the last key of the one before
+    let q = kv.all().limit(2)
+    let mut page = st.scan(q)?
+    while page.len() > 0 {
+        print("a page of {page.len()}")
+        page = st.scan(q.after(page[page.len() - 1].key))?
+    }
+
+    // a cursor reads a long range a piece at a time, all of it from one snapshot
+    let mut c = st.cursor(kv.prefix("b".bytes()))?
+    let mut n = 0
+    while true {
+        match c.next()? {
+            Some(entry) => { n += 1 }
+            None => break
+        }
+    }
+    print("the cursor gave {n} entries")
+    Ok(true)
+}
+
+fn snapshots(st: kv.Store) -> Result[bool, kv.Error] uses fs, io, clock {
+    let v = st.put("counter".bytes(), "1".bytes())?
+    let snap = st.snapshot()?
+    let v2 = st.put("counter".bytes(), "2".bytes())?
+    let then = snap.get("counter".bytes())?.unwrap()
+    let now = st.get("counter".bytes())?.unwrap()
+    print("the snapshot reads version {then.version}, the store version {now.version}")
+    Ok(true)
+}
+
+fn increment(st: kv.Store, key: List[u8]) -> Result[u64, kv.Error] uses fs, io, clock {
+    while true {
+        let snap = st.snapshot()?
+        let (count, version) = match snap.get(key)? {
+            Some(item) => (item.value.len() as u64, item.version)
+            None => (0, 0)
+        }
+        // the new value, from what the snapshot showed: here one more byte
+        let mut value: List[u8] = List.new()
+        for i in 0..count + 1 { value.push(46) }
+        let mut b = kv.batch()
+        b.put_if(key, value, kv.Version(version))
+        match st.write(b) {
+            Ok(_) => return Ok(count + 1)
+            Err(kv.Conflict(_, _)) => {}
+            Err(e) => return Err(e)
+        }
+    }
+    Ok(0)
+}
+
+fn shared(st: kv.Store) -> Result[bool, kv.Error] uses fs, io, clock, threads {
+    let mut tasks: List[Task[bool]] = List.new()
+    for t in 0..4 {
+        tasks.push(spawn(|| -> bool {
+            let mut ok = true
+            for i in 0..25 {
+                match increment(st, "hits".bytes()) {
+                    Ok(_) => {}
+                    Err(_) => { ok = false }
+                }
+            }
+            ok
+        }))
+    }
+    let mut all = true
+    for t in tasks { all = all && t.join() }
+    let hits = st.get("hits".bytes())?.unwrap()
+    print("4 tasks, 25 increments each, all fine: {all}; the count is {hits.value.len()}")
+    Ok(true)
+}
+
+fn pairs(st: kv.Store) -> Result[bool, kv.Error] uses fs, io, clock {
+    let user = "user#7".bytes()
+    let v1 = st.put(keys.pair(user, "order#0001".bytes()), "new".bytes())?
+    let v2 = st.put(keys.pair(user, "order#0002".bytes()), "new".bytes())?
+    let v3 = st.put(keys.pair(user, "profile".bytes()), "Ada".bytes())?
+    let everything = st.scan(kv.prefix(keys.partition(user)))?
+    let orders = st.scan(kv.prefix(keys.pair(user, "order#".bytes())))?
+    print("{everything.len()} items of the user, {orders.len()} of them orders")
+    match keys.split(orders[0].key) {
+        Some((pk, sk)) => print("the first: {util.text(pk)} / {util.text(sk)}")
+        None => {}
+    }
+    Ok(true)
+}
+
+fn options(dir: List[u8]) -> Result[bool, kv.Error] uses fs, io, clock {
+    let mut o = kv.options()
+    o.sync = kv.Every(100)          // fsync at most every 100 ms; kv.Always is the default
+    o.cache_bytes = 1048576         // 1 MiB of cached tree nodes
+    let st = kv.open(dir, o)?
+    let v = st.put("k".bytes(), "v".bytes())?
+    st.sync()?                      // make everything written so far durable now
+    let s = st.stats()?
+    print("sequence {s.sequence}, {s.entries} entries, the tree's records take {s.live_bytes} bytes")
+    st.compact()?
+    let report = st.check()?
+    print("checked: {report.entries} entries in {report.nodes} nodes")
+    st.close()?
+    Ok(true)
+}
+
+fn run(dir: List[u8]) -> Result[bool, kv.Error] uses fs, io, clock, threads {
+    basics(dir)?
+    let fresh = fs.remove_all(dir)
+    let st = kv.open(dir, kv.options())?
+    batches(st)?
+    let v = st.put("config".bytes(), "set".bytes())?
+    batches(st)?
+    batches(st)?
+    st.close()?
+    let fresh2 = fs.remove_all(dir)
+    let st2 = kv.open(dir, kv.options())?
+    scans(st2)?
+    snapshots(st2)?
+    shared(st2)?
+    pairs(st2)?
+    st2.close()?
+    let fresh3 = fs.remove_all(dir)
+    options(dir)
+}
+
+fn main() uses fs, io, clock, threads {
+    let dir = util.fresh("readme")
+    match run(dir) {
+        Ok(_) => {}
+        Err(e) => print("failed: {e}")
+    }
+    let gone = fs.remove_all(dir)
+}

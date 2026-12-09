@@ -1,0 +1,100 @@
+//! kv.keys: the encoding of (partition key, sort key) pairs keeps the order of the pairs,
+//! and no partition's prefix selects a key of another partition.
+
+import std.bytes
+import kv.keys
+import kv.tests.util as util
+
+fn b(s: str) -> List[u8] { s.bytes() }
+
+fn hex(d: List[u8]) -> String { util.text(bytes.hex(d)) }
+
+/// Byte strings over 0, 1, 97 and 255 of every length up to 2, and one longer.
+fn samples() -> List[List[u8]] {
+    let alphabet: List[u8] = List[0, 1, 97, 255]
+    let mut out: List[List[u8]] = List.new()
+    out.push(List.new())
+    for x in alphabet {
+        let mut one: List[u8] = List.new()
+        one.push(x)
+        out.push(one)
+        for y in alphabet {
+            let mut two: List[u8] = List.new()
+            two.push(x)
+            two.push(y)
+            out.push(two)
+        }
+    }
+    out.push(b("user#42"))
+    out
+}
+
+fn sign(x: i32) -> i32 {
+    if x < 0 { return -1 }
+    if x > 0 { return 1 }
+    0
+}
+
+fn main() uses io {
+    let ab = b("ab")
+    let cd = b("cd")
+    print("partition 'ab': {hex(keys.partition(ab))}")
+    print("pair 'ab' 'cd': {hex(keys.pair(ab, cd))}")
+    let mut z: List[u8] = List.new()
+    z.push(97)
+    z.push(0)
+    z.push(98)
+    print("partition 61 00 62: {hex(keys.partition(z))}")
+    print("pair '' '': {hex(keys.pair(List.new(), List.new()))}")
+
+    let s = samples()
+    let mut pairs = 0
+    let mut order_wrong = 0
+    let mut split_wrong = 0
+    let mut prefix_wrong = 0
+    for p1 in s {
+        for s1 in s {
+            let k1 = keys.pair(p1, s1)
+            match keys.split(k1) {
+                Some((p, q)) => {
+                    if !bytes.eq(p, p1) || !bytes.eq(q, s1) { split_wrong += 1 }
+                }
+                None => { split_wrong += 1 }
+            }
+            for p2 in s {
+                // a partition's prefix starts exactly the keys of that partition
+                let inside = bytes.starts_with(k1, keys.partition(p2))
+                if inside != bytes.eq(p1, p2) { prefix_wrong += 1 }
+                for s2 in s {
+                    let k2 = keys.pair(p2, s2)
+                    let mut want = bytes.compare(p1, p2)
+                    if want == 0 { want = bytes.compare(s1, s2) }
+                    if sign(bytes.compare(k1, k2)) != sign(want) { order_wrong += 1 }
+                    pairs += 1
+                }
+            }
+        }
+    }
+    print("{s.len()} byte strings, {pairs} pairs of keys compared")
+    print("order differs from the order of the pairs: {order_wrong}")
+    print("split does not give the parts back: {split_wrong}")
+    print("a partition prefix matches another partition's key: {prefix_wrong}")
+
+    let mut not_keys = 0
+    let others = [b(""), b("abc"), z]
+    for o in others {
+        match keys.split(o) {
+            Some(_) => {}
+            None => { not_keys += 1 }
+        }
+    }
+    let mut odd: List[u8] = List.new()
+    odd.push(97)
+    odd.push(0)
+    odd.push(7)
+    match keys.split(odd) {
+        Some(_) => {}
+        None => { not_keys += 1 }
+    }
+    print("bytes that are not an encoded key, refused by split: {not_keys} of 4")
+}

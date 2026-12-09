@@ -1,0 +1,19 @@
+//! The example's output, recorded.
+
+import std.env
+import std.fs
+import table
+
+fn main() uses fs, io, clock {
+    let base = match env.get("KV_TEST_DIR".bytes()) {
+        Some(d) => if d.len() > 0 { d } else { "target".bytes() }
+        None => "target".bytes()
+    }
+    let dir = fs.join(base, "table-test".bytes())
+    let gone = fs.remove_all(dir)
+    match table.demo(dir) {
+        Ok(_) => {}
+        Err(e) => print("failed: {e}")
+    }
+    let cleaned = fs.remove_all(dir)
+}

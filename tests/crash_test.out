@@ -1,0 +1,11 @@
+short: cut at 6602 offsets of 6601 bytes (10 batches): 6602 hold exactly the whole batches, 826 of them written to and reopened, 0 wrong
+short: one byte changed at 2201 offsets: 22 in the header refused, 2179 hold exactly the batches before the damage, 0 wrong
+short: a 512-byte sector zeroed at 12 places: 12 hold exactly the batches before it, 0 wrong
+short: bytes after the end, 10 cases: 10 unchanged, 0 wrong
+synced: cut at 971 offsets of 6601 bytes (10 batches): 971 hold exactly the whole batches, 122 of them written to and reopened, 0 wrong
+synced: one byte changed at 2179 offsets: 106 in the last block (the batch before it is the state), 99 in the current tree (check reports it), 1974 in records no longer used, 0 wrong
+long: cut at 691 offsets of 517071 bytes (115 batches): 691 hold exactly the whole batches, 87 of them written to and reopened, 0 wrong
+long: one byte changed at 173 offsets: 1 in the header refused, 172 hold exactly the batches before the damage, 0 wrong
+long: a 512-byte sector zeroed at 195 places: 195 hold exactly the batches before it, 0 wrong
+compacted: cut at every 7th of the offsets, 2809, after a compaction (8 batches follow it): 2809 hold exactly the whole batches, 0 wrong
+compacted: with an unfinished compaction file: 1 unchanged, file removed: true
