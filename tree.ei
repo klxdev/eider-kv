@@ -1,0 +1,751 @@
+//! kv.tree: the B+tree over the records of kv.format. Internal to the package.
+//!
+//! Three parts:
+//! - reading: `find` and `walk` go from a root pointer down through records, which they
+//!   search as bytes (nothing is decoded); records come through a small cache;
+//! - changing: a `Txn` holds the nodes one write batch changes, decoded, and `put` and
+//!   `remove` change them in memory; `emit` then appends them, children first, to the
+//!   block that the store writes in one go. Nothing in the file is ever overwritten: a
+//!   changed node is a new record, and so is every node above it up to the root;
+//! - rebuilding: `Builder` writes a tree bottom-up from entries in key order (compaction),
+//!   and `audit` reads a whole tree and checks it.
+
+import std.bytes
+import std.fd
+import kv.format as f
+
+/// What reading the file can fail with: the operating system refused (`Disk`), or the
+/// bytes are not what was written (`Damaged`).
+pub(pkg) type Fault = | Disk(msg: String) | Damaged(msg: String)
+
+fn damaged(what: str, off: u64) -> Fault {
+    let mut m = String.from(what)
+    m.push_str(" (offset ")
+    m.append(String.from_int(off as i64))
+    m.push_str(")")
+    Damaged(m)
+}
+
+// ---- the record cache
+//
+// Records that were read and checked, by (file generation, offset). Shared by every
+// thread that uses the store, so it is a list of small Mutexes (a lookup locks one of
+// them): `SLOTS` records each, replaced in turn. A record handed out is a copy.
+
+const SLOTS: usize = 8
+
+pub(pkg) type Shard = { gens: List[u64], offs: List[u64], recs: List[List[u8]], next: usize }
+
+pub(pkg) type Cache = { shards: List[Mutex[Shard]] }
+
+/// A cache of about `records` records (rounded up to a multiple of 8; 0: no cache).
+pub(pkg) fn cache(records: usize) -> Cache {
+    let mut shards: List[Mutex[Shard]] = List.new()
+    let n = (records + SLOTS - 1) / SLOTS
+    for i in 0..n { shards.push(Mutex.new(Shard(List.new(), List.new(), List.new(), 0))) }
+    Cache(shards)
+}
+
+fn shard_of(c: Cache, gen: u64, off: u64) -> usize {
+    let h = (off +% gen *% 1000003) *% 11400714785074694791
+    ((h >> 32) % (c.shards.len() as u64)) as usize
+}
+
+fn cache_get(c: Cache, gen: u64, off: u64) -> Option[List[u8]] {
+    if c.shards.len() == 0 { return None }
+    c.shards[shard_of(c, gen, off)].modify(|inout s: Shard| -> Option[List[u8]] {
+        let mut hit: Option[List[u8]] = None
+        for j in 0..s.offs.len() {
+            if s.offs[j] == off && s.gens[j] == gen { hit = Some(s.recs[j]) }
+        }
+        hit
+    })
+}
+
+fn cache_put(c: Cache, gen: u64, off: u64, rec: List[u8]) {
+    if c.shards.len() == 0 { return }
+    c.shards[shard_of(c, gen, off)].modify(|inout s: Shard| -> bool {
+        for j in 0..s.offs.len() {
+            if s.offs[j] == off && s.gens[j] == gen { return false }
+        }
+        if s.offs.len() < SLOTS {
+            s.gens.push(gen)
+            s.offs.push(off)
+            s.recs.push(rec)
+        } else {
+            let at = s.next
+            s.gens[at] = gen
+            s.offs[at] = off
+            s.recs[at] = rec
+            s.next = (at + 1) % SLOTS
+        }
+        true
+    })
+}
+
+// ---- reading records
+
+/// Where records come from: a descriptor, the generation of its file (compaction makes a
+/// new file, and the cache must not mix the two), the file's salt, and the cache.
+pub(pkg) type Source = { fd: i32, gen: u64, salt: u64, cache: Cache }
+
+/// The `len` bytes at `off`, or fewer when the file ends before.
+pub(pkg) fn read_exact(fd: i32, off: u64, len: usize) -> Result[List[u8], Fault] uses io {
+    let mut out: List[u8] = List.new()
+    while out.len() < len {
+        match fd.read_at(fd, (len - out.len()) as i64, (off as i64) + (out.len() as i64)) {
+            Ok(chunk) => {
+                if chunk.len() == 0 { return Ok(out) }
+                if out.len() == 0 { out = chunk } else { out.extend(chunk) }
+            }
+            Err(e) => { return Err(Disk(e)) }
+        }
+    }
+    Ok(out)
+}
+
+/// All of `data` at `off`.
+pub(pkg) fn write_exact(fd: i32, data: List[u8], off: u64) -> Result[bool, Fault] uses io {
+    let mut done: usize = 0
+    while done < data.len() {
+        let r = if done == 0 { fd.write_at(fd, data, off as i64) } else { fd.write_at(fd, data.slice(done, data.len()), (off as i64) + (done as i64)) }
+        match r {
+            Ok(n) => {
+                if n <= 0 { return Err(Disk(String.from("write: nothing was written"))) }
+                done += n as usize
+            }
+            Err(e) => { return Err(Disk(e)) }
+        }
+    }
+    Ok(true)
+}
+
+/// The record at `p`, checked, not through the cache.
+pub(pkg) fn read_record(s: Source, p: f.Ptr) -> Result[List[u8], Fault] uses io {
+    if p.off < f.HEADER_LEN || (p.len as usize) < f.OVERHEAD { return Err(damaged("a pointer does not name a record", p.off)) }
+    let rec = read_exact(s.fd, p.off, p.len as usize)?
+    if rec.len() != (p.len as usize) { return Err(damaged("the file ends inside a record", p.off)) }
+    match f.unseal(rec, p.off, s.salt) {
+        Ok(_) => Ok(rec)
+        Err(why) => Err(damaged(why, p.off))
+    }
+}
+
+/// The node at `p` (a leaf or a branch), through the cache.
+pub(pkg) fn load(s: Source, p: f.Ptr) -> Result[List[u8], Fault] uses io {
+    match cache_get(s.cache, s.gen, p.off) {
+        Some(rec) => { return Ok(rec) }
+        None => {}
+    }
+    let rec = read_record(s, p)?
+    if rec[0] != f.LEAF && rec[0] != f.BRANCH { return Err(damaged("a record that should be a node is not one", p.off)) }
+    cache_put(s.cache, s.gen, p.off, rec)
+    Ok(rec)
+}
+
+/// The bytes of a value a leaf holds.
+pub(pkg) fn value_of(s: Source, v: f.Val) -> Result[List[u8], Fault] uses io {
+    match v {
+        f.Inline(b) => Ok(b)
+        f.Fresh(b) => Ok(b)
+        f.Stored(p) => {
+            let rec = read_record(s, p)?
+            if rec[0] != f.VALUE { return Err(damaged("a record that should be a value is not one", p.off)) }
+            Ok(rec.slice(5, rec.len() - 8))
+        }
+    }
+}
+
+// ---- lookups
+
+/// An entry as a leaf holds it.
+pub(pkg) type Hit = { key: List[u8], ver: u64, val: f.Val }
+
+/// The entry of `key` in the tree at `root`.
+pub(pkg) fn find(s: Source, root: f.Ptr, key: List[u8]) -> Result[Option[Hit], Fault] uses io {
+    if root.off == 0 { return Ok(None) }
+    let mut p = f.Ptr(root.off, root.len)
+    while true {
+        let rec = load(s, p)?
+        if rec[0] == f.LEAF {
+            let i = f.lower_bound(rec, key)
+            if i < f.count(rec) {
+                let e = f.entry(rec, i)
+                if f.compare_at(rec, e, key) == 0 {
+                    return Ok(Some(Hit(key, f.leaf_version(rec, e), f.leaf_value(rec, e))))
+                }
+            }
+            return Ok(None)
+        }
+        p = f.branch_child(rec, f.entry(rec, f.child_for(rec, key)))
+    }
+    Ok(None)
+}
+
+/// A range of keys: from `lo` (included) up to `hi` (excluded; no upper end when `bounded`
+/// is false), at most `limit` entries, from the high end down when `reverse`.
+pub(pkg) type Span = { lo: List[u8], bounded: bool, hi: List[u8], reverse: bool, limit: usize }
+
+/// Appends the entries of the subtree at `p` that are in `sp`, in the order `sp` asks for,
+/// until `out` holds `sp.limit` entries.
+pub(pkg) fn walk(s: Source, p: f.Ptr, sp: Span, inout out: List[Hit]) -> Result[bool, Fault] uses io {
+    if p.off == 0 || out.len() >= sp.limit { return Ok(true) }
+    let rec = load(s, p)?
+    let n = f.count(rec)
+    if rec[0] == f.LEAF {
+        let a = f.lower_bound(rec, sp.lo)
+        let b = if sp.bounded { f.lower_bound(rec, sp.hi) } else { n }
+        if !sp.reverse {
+            let mut i = a
+            while i < b && out.len() < sp.limit {
+                let e = f.entry(rec, i)
+                out.push(Hit(f.key_at(rec, e), f.leaf_version(rec, e), f.leaf_value(rec, e)))
+                i += 1
+            }
+        } else {
+            let mut i = b
+            while i > a && out.len() < sp.limit {
+                i -= 1
+                let e = f.entry(rec, i)
+                out.push(Hit(f.key_at(rec, e), f.leaf_version(rec, e), f.leaf_value(rec, e)))
+            }
+        }
+        return Ok(true)
+    }
+    if n == 0 { return Ok(true) }
+    // the children that can hold a key of the range: from the one that holds `lo` to the
+    // last whose first key is below `hi`
+    let a = f.child_for(rec, sp.lo)
+    let mut b = n - 1
+    if sp.bounded {
+        let l = f.lower_bound(rec, sp.hi)
+        b = if l == 0 { 0 } else { l - 1 }
+    }
+    if b < a { return Ok(true) }
+    if !sp.reverse {
+        let mut i = a
+        while i <= b && out.len() < sp.limit {
+            walk(s, f.branch_child(rec, f.entry(rec, i)), sp, inout out)?
+            i += 1
+        }
+    } else {
+        let mut i = b + 1
+        while i > a && out.len() < sp.limit {
+            i -= 1
+            walk(s, f.branch_child(rec, f.entry(rec, i)), sp, inout out)?
+        }
+    }
+    Ok(true)
+}
+
+// ---- a write batch's working tree
+
+/// The nodes a batch changes, decoded, and the state the batch leads to. A pointer with
+/// the top bit of its offset set is an index into `nodes` instead of a place in the file.
+/// `live` counts the bytes of the records that are reachable from `root` in the file;
+/// nodes that are only in `nodes` are added when `emit` writes them.
+pub(pkg) type Txn = { nodes: List[f.Node], root: f.Ptr, count: u64, live: u64, target: usize, inline_max: usize }
+
+const DIRTY: u64 = 9223372036854775808
+
+pub(pkg) fn is_dirty(p: f.Ptr) -> bool { (p.off & DIRTY) != 0 }
+fn index(p: f.Ptr) -> usize { (p.off & (DIRTY - 1)) as usize }
+fn dptr(i: usize) -> f.Ptr { f.Ptr(DIRTY | (i as u64), 0) }
+
+pub(pkg) fn txn(root: f.Ptr, count: u64, live: u64, target: usize, inline_max: usize) -> Txn {
+    Txn(List.new(), f.Ptr(root.off, root.len), count, live, target, inline_max)
+}
+
+/// The index in `t.nodes` of the node at `p`, decoding it from the file when it is not
+/// there yet (its record is then no longer part of the tree).
+fn open_node(inout t: Txn, s: Source, p: f.Ptr) -> Result[usize, Fault] uses io {
+    if is_dirty(p) { return Ok(index(p)) }
+    let rec = load(s, p)?
+    t.live -= p.len as u64
+    t.nodes.push(f.decode(rec))
+    Ok(t.nodes.len() - 1)
+}
+
+/// Where `k` is among `keys`: the index of the first key that is not less, and whether
+/// that key is `k`.
+fn position(keys: List[List[u8]], k: List[u8]) -> (usize, bool) {
+    let mut lo: usize = 0
+    let mut hi = keys.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if bytes.compare(keys[mid], k) < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    (lo, lo < keys.len() && bytes.eq(keys[lo], k))
+}
+
+/// The child of a decoded branch that holds `k`.
+fn child_index(keys: List[List[u8]], k: List[u8]) -> usize {
+    let (i, same) = position(keys, k)
+    if same { return i }
+    if i == 0 { 0 } else { i - 1 }
+}
+
+/// Goes from the root to the leaf that holds `key`, making every node on the way part of
+/// the transaction. `path` gets the branches passed and `pos` the child taken in each.
+fn descend(inout t: Txn, s: Source, key: List[u8], inout path: List[usize], inout pos: List[usize]) -> Result[usize, Fault] uses io {
+    let r = f.Ptr(t.root.off, t.root.len)
+    let mut cur = open_node(inout t, s, r)?
+    t.root = dptr(cur)
+    while !t.nodes[cur].leaf {
+        let i = child_index(t.nodes[cur].keys, key)
+        let kp = f.Ptr(t.nodes[cur].kids[i].off, t.nodes[cur].kids[i].len)
+        let c = open_node(inout t, s, kp)?
+        t.nodes[cur].kids[i] = dptr(c)
+        path.push(cur)
+        pos.push(i)
+        cur = c
+    }
+    Ok(cur)
+}
+
+/// The length of the record that the node at `p` is or will be.
+fn size_at(t: Txn, p: f.Ptr) -> usize {
+    if is_dirty(p) { return f.node_size(t.nodes[index(p)]) }
+    p.len as usize
+}
+
+/// Moves the upper part of node `cur` into a new node and returns its index. A leaf keeps
+/// at least one entry on each side, a branch two (a branch of one child would not make the
+/// tree any lower). `at_end`: the node grew at its end, so the next keys probably follow
+/// there too, and the lower part keeps all but the last entries, which leaves full nodes
+/// behind a run of ascending keys. Otherwise the split is near the middle, by bytes.
+fn split(inout t: Txn, cur: usize, at_end: bool) -> usize {
+    let n = t.nodes[cur].keys.len()
+    let min: usize = if t.nodes[cur].leaf { 1 } else { 2 }
+    let mut at = n - min
+    if !at_end {
+        let total = f.node_size(t.nodes[cur])
+        let mut acc: usize = 0
+        at = 0
+        while at < n - min && (at < min || acc * 2 < total) {
+            acc += f.entry_size(t.nodes[cur], at)
+            at += 1
+        }
+    }
+    let mut right = if t.nodes[cur].leaf { f.empty_leaf() } else { f.empty_branch() }
+    right.keys = t.nodes[cur].keys.slice(at, n)
+    t.nodes[cur].keys.truncate(at)
+    if t.nodes[cur].leaf {
+        right.vers = t.nodes[cur].vers.slice(at, n)
+        right.vals = t.nodes[cur].vals.slice(at, n)
+        t.nodes[cur].vers.truncate(at)
+        t.nodes[cur].vals.truncate(at)
+    } else {
+        right.kids = t.nodes[cur].kids.slice(at, n)
+        t.nodes[cur].kids.truncate(at)
+    }
+    t.nodes.push(right)
+    t.nodes.len() - 1
+}
+
+/// Appends the entries of node `from` to node `to` (its left neighbour under one parent).
+/// `sep` is the parent's key for `from`: in a branch it replaces the first key of `from`,
+/// which need not be a lower bound of its first child.
+fn merge(inout t: Txn, to: usize, from: usize, sep: List[u8]) {
+    let mut src = t.nodes[from].copy()
+    if !src.leaf { src.keys[0] = sep }
+    t.nodes[to].keys.extend(src.keys)
+    t.nodes[to].vers.extend(src.vers)
+    t.nodes[to].vals.extend(src.vals)
+    t.nodes[to].kids.extend(src.kids)
+    t.nodes[from] = f.empty_leaf()
+}
+
+/// Restores the tree's shape after a change to node `cur`, whose parents are `path` (with
+/// the child index taken in each in `pos`): a node that grew past the target size is
+/// split, an empty one is taken out of its parent, a small one joins a neighbour when both
+/// fit in three quarters of a node; each of these changes the parent, which is looked at
+/// next. `at_end`: the change was an entry added at the end of `cur`.
+fn repair(inout t: Txn, s: Source, leaf: usize, path: List[usize], pos: List[usize], grew_at_end: bool) -> Result[bool, Fault] uses io {
+    let mut cur = leaf.copy()
+    let mut level = path.len()
+    let mut at_end = grew_at_end.copy()
+    while true {
+        let n = t.nodes[cur].keys.len()
+        let size = f.node_size(t.nodes[cur])
+        let min_split: usize = if t.nodes[cur].leaf { 2 } else { 4 }
+        if n == 0 {
+            if level == 0 {
+                t.root = f.none()
+                break
+            }
+            let parent = path[level - 1]
+            let i = pos[level - 1]
+            t.nodes[parent].keys.remove(i)
+            t.nodes[parent].kids.remove(i)
+            cur = parent
+            level -= 1
+            at_end = false
+            continue
+        }
+        if size > t.target && n >= min_split {
+            let right = split(inout t, cur, at_end)
+            let sep = t.nodes[right].keys[0].copy()
+            if level == 0 {
+                let mut top = f.empty_branch()
+                top.keys.push(t.nodes[cur].keys[0].copy())
+                top.kids.push(dptr(cur))
+                top.keys.push(sep)
+                top.kids.push(dptr(right))
+                t.nodes.push(top)
+                t.root = dptr(t.nodes.len() - 1)
+                break
+            }
+            let parent = path[level - 1]
+            let i = pos[level - 1]
+            at_end = at_end && i + 1 == t.nodes[parent].keys.len()
+            t.nodes[parent].keys.insert(i + 1, sep)
+            t.nodes[parent].kids.insert(i + 1, dptr(right))
+            cur = parent
+            level -= 1
+            continue
+        }
+        if size < t.target / 4 && level > 0 {
+            let parent = path[level - 1]
+            let i = pos[level - 1]
+            let nk = t.nodes[parent].kids.len()
+            if nk > 1 {
+                let j = if i + 1 < nk { i + 1 } else { i - 1 }
+                let jp = f.Ptr(t.nodes[parent].kids[j].off, t.nodes[parent].kids[j].len)
+                // the two payloads in one record: one header and one count fewer
+                if size + size_at(t, jp) - f.OVERHEAD - 2 <= t.target / 4 * 3 {
+                    let sib = open_node(inout t, s, jp)?
+                    let (left, right, ri) = if j > i { (cur, sib, j) } else { (sib, cur, i) }
+                    let sep = t.nodes[parent].keys[ri].copy()
+                    merge(inout t, left, right, sep)
+                    t.nodes[parent].kids[ri - 1] = dptr(left)
+                    t.nodes[parent].keys.remove(ri)
+                    t.nodes[parent].kids.remove(ri)
+                    cur = parent
+                    level -= 1
+                    at_end = false
+                    continue
+                }
+            }
+        }
+        break
+    }
+    // a root with one child gives way to it
+    while is_dirty(t.root) {
+        let r = index(t.root)
+        if t.nodes[r].leaf || t.nodes[r].kids.len() != 1 { break }
+        t.root = f.Ptr(t.nodes[r].kids[0].off, t.nodes[r].kids[0].len)
+    }
+    Ok(true)
+}
+
+/// Sets `key` to `value` with version `ver`. Whether the key was there before.
+pub(pkg) fn put(inout t: Txn, s: Source, key: List[u8], value: List[u8], ver: u64) -> Result[bool, Fault] uses io {
+    let val = if value.len() <= t.inline_max { f.Inline(value) } else { f.Fresh(value) }
+    if t.root.off == 0 {
+        let mut leaf = f.empty_leaf()
+        leaf.keys.push(key)
+        leaf.vers.push(ver)
+        leaf.vals.push(val)
+        t.nodes.push(leaf)
+        t.root = dptr(t.nodes.len() - 1)
+        t.count += 1
+        return Ok(false)
+    }
+    let mut path: List[usize] = List.new()
+    let mut pos: List[usize] = List.new()
+    let cur = descend(inout t, s, key, inout path, inout pos)?
+    let (i, same) = position(t.nodes[cur].keys, key)
+    let mut at_end = false
+    if same {
+        forget(inout t, cur, i)
+        t.nodes[cur].vers[i] = ver
+        t.nodes[cur].vals[i] = val
+    } else {
+        at_end = i == t.nodes[cur].keys.len()
+        t.nodes[cur].keys.insert(i, key)
+        t.nodes[cur].vers.insert(i, ver)
+        t.nodes[cur].vals.insert(i, val)
+        t.count += 1
+    }
+    repair(inout t, s, cur, path, pos, at_end)?
+    Ok(same)
+}
+
+/// Entry `i` of leaf `cur` is about to go: a value record it points to is no longer part
+/// of the tree.
+fn forget(inout t: Txn, cur: usize, i: usize) {
+    let gone: u64 = match t.nodes[cur].vals[i] {
+        f.Stored(p) => p.len as u64
+        f.Inline(_) => 0
+        f.Fresh(_) => 0
+    }
+    t.live -= gone
+}
+
+/// Removes `key`. Whether it was there.
+pub(pkg) fn remove(inout t: Txn, s: Source, key: List[u8]) -> Result[bool, Fault] uses io {
+    if t.root.off == 0 { return Ok(false) }
+    let mut path: List[usize] = List.new()
+    let mut pos: List[usize] = List.new()
+    let cur = descend(inout t, s, key, inout path, inout pos)?
+    let (i, same) = position(t.nodes[cur].keys, key)
+    if !same { return Ok(false) }
+    forget(inout t, cur, i)
+    t.nodes[cur].keys.remove(i)
+    t.nodes[cur].vers.remove(i)
+    t.nodes[cur].vals.remove(i)
+    t.count -= 1
+    repair(inout t, s, cur, path, pos, false)?
+    Ok(true)
+}
+
+/// The records of one write, as they will be in the file from offset `base` on, and their
+/// sums (8 bytes each) for the commit record.
+pub(pkg) type Block = { out: List[u8], sums: List[u8], base: u64, salt: u64 }
+
+pub(pkg) fn block(base: u64, salt: u64) -> Block { Block(List.new(), List.new(), base, salt) }
+
+fn store(inout b: Block, kind: u8, payload: List[u8]) -> f.Ptr {
+    let off = b.base + (b.out.len() as u64)
+    let sum = f.seal(inout b.out, kind, payload, off, b.salt)
+    f.put64(inout b.sums, sum)
+    f.Ptr(off, (payload.len() + f.OVERHEAD) as u32)
+}
+
+/// Appends node `i` of the transaction to the block, after the nodes below it that are
+/// not in the file yet and after the values of its entries that are too long for a leaf.
+/// The result is where it will be.
+pub(pkg) fn emit(inout t: Txn, i: usize, inout b: Block) -> f.Ptr {
+    let n = t.nodes[i].keys.len()
+    if t.nodes[i].leaf {
+        for j in 0..n {
+            let fresh: Option[List[u8]] = match t.nodes[i].vals[j] {
+                f.Fresh(d) => Some(d)
+                f.Inline(_) => None
+                f.Stored(_) => None
+            }
+            match fresh {
+                Some(d) => {
+                    let p = store(inout b, f.VALUE, d)
+                    t.live += p.len as u64
+                    t.nodes[i].vals[j] = f.Stored(p)
+                }
+                None => {}
+            }
+        }
+    } else {
+        for j in 0..n {
+            let k = f.Ptr(t.nodes[i].kids[j].off, t.nodes[i].kids[j].len)
+            if is_dirty(k) {
+                let p = emit(inout t, index(k), inout b)
+                t.nodes[i].kids[j] = p
+            }
+        }
+    }
+    let kind = if t.nodes[i].leaf { f.LEAF } else { f.BRANCH }
+    let p = store(inout b, kind, f.encode(t.nodes[i]))
+    t.live += p.len as u64
+    p
+}
+
+/// Appends the transaction's tree to the block; the root's place (offset 0: an empty tree).
+pub(pkg) fn emit_root(inout t: Txn, inout b: Block) -> f.Ptr {
+    if !is_dirty(t.root) { return f.Ptr(t.root.off, t.root.len) }
+    let r = index(t.root)
+    emit(inout t, r, inout b)
+}
+
+// ---- checking a whole tree
+
+/// What `audit` counted: node records, value records, entries, the bytes of all those
+/// records, and the number of levels.
+pub(pkg) type Audit = { nodes: u64, values: u64, entries: u64, bytes: u64, height: usize }
+
+pub(pkg) fn audit_new() -> Audit { Audit(0, 0, 0, 0, 0) }
+
+/// Reads every record of the subtree at `p` from the file (not the cache), checks each
+/// sum, and checks the tree's rules: keys ascending in every node and inside the bounds
+/// their parents give (`lo` included, `hi` excluded), no empty node, every leaf at the
+/// same depth, every long value a value record.
+pub(pkg) fn audit(s: Source, p: f.Ptr, depth: usize, lo: Option[List[u8]], hi: Option[List[u8]], inout a: Audit) -> Result[bool, Fault] uses io {
+    let rec = read_record(s, p)?
+    if rec[0] != f.LEAF && rec[0] != f.BRANCH { return Err(damaged("a record that should be a node is not one", p.off)) }
+    let node = f.decode(rec)
+    let n = node.keys.len()
+    a.nodes += 1
+    a.bytes += p.len as u64
+    if n == 0 { return Err(damaged("a node is empty", p.off)) }
+    for i in 0..n {
+        if i > 0 && bytes.compare(node.keys[i - 1], node.keys[i]) >= 0 { return Err(damaged("a node's keys are not ascending", p.off)) }
+        // a branch's first key is not looked at by lookups and need not be in the bounds
+        if node.leaf || i > 0 {
+            match lo {
+                Some(l) => {
+                    if bytes.compare(node.keys[i], l) < 0 { return Err(damaged("a key is below its parent's bound", p.off)) }
+                }
+                None => {}
+            }
+            match hi {
+                Some(h) => {
+                    if bytes.compare(node.keys[i], h) >= 0 { return Err(damaged("a key is above its parent's bound", p.off)) }
+                }
+                None => {}
+            }
+        }
+    }
+    if node.leaf {
+        if a.height == 0 { a.height = depth }
+        if a.height != depth { return Err(damaged("the leaves are not at one depth", p.off)) }
+        a.entries += n as u64
+        for i in 0..n {
+            match node.vals[i] {
+                f.Stored(vp) => {
+                    let v = read_record(s, vp)?
+                    if v[0] != f.VALUE { return Err(damaged("a record that should be a value is not one", vp.off)) }
+                    a.values += 1
+                    a.bytes += vp.len as u64
+                }
+                f.Inline(_) => {}
+                f.Fresh(_) => {}
+            }
+        }
+        return Ok(true)
+    }
+    for i in 0..n {
+        let clo = if i > 0 { Some(node.keys[i]) } else { lo }
+        let chi = if i + 1 < n { Some(node.keys[i + 1]) } else { hi }
+        audit(s, node.kids[i], depth + 1, clo, chi, inout a)?
+    }
+    Ok(true)
+}
+
+// ---- building a tree from sorted entries (compaction)
+
+/// The entries waiting to become one branch node.
+pub(pkg) type Level = { keys: List[List[u8]], kids: List[f.Ptr], size: usize }
+
+/// Writes a tree to `fd` from entries given in key order: full leaves first, each branch
+/// when the nodes below it fill it. `out` holds the records not written yet (they start at
+/// offset `pos`), so memory stays at about `FLUSH` bytes plus one node per level.
+pub(pkg) type Builder = { fd: i32, pos: u64, out: List[u8], salt: u64, target: usize, leaf: f.Node, leaf_size: usize, levels: List[Level], live: u64, count: u64 }
+
+const FLUSH: usize = 1048576
+
+pub(pkg) fn builder(fd: i32, pos: u64, salt: u64, target: usize) -> Builder {
+    Builder(fd, pos, List.new(), salt, target, f.empty_leaf(), 0, List.new(), 0, 0)
+}
+
+/// Writes what `out` holds.
+pub(pkg) fn flush(inout b: Builder) -> Result[bool, Fault] uses io {
+    if b.out.len() > 0 {
+        write_exact(b.fd, b.out, b.pos)?
+        b.pos += b.out.len() as u64
+        b.out = List.new()
+    }
+    Ok(true)
+}
+
+fn keep(inout b: Builder, kind: u8, payload: List[u8]) -> Result[f.Ptr, Fault] uses io {
+    if b.out.len() >= FLUSH { flush(inout b)? }
+    let off = b.pos + (b.out.len() as u64)
+    let sum = f.seal(inout b.out, kind, payload, off, b.salt)
+    let p = f.Ptr(off, (payload.len() + f.OVERHEAD) as u32)
+    b.live += p.len as u64
+    Ok(p)
+}
+
+fn push_child(inout b: Builder, lvl: usize, key: List[u8], kid: f.Ptr) -> Result[bool, Fault] uses io {
+    if lvl == b.levels.len() { b.levels.push(Level(List.new(), List.new(), 0)) }
+    let add = 16 + key.len()
+    if b.levels[lvl].kids.len() >= 2 && f.OVERHEAD + 2 + b.levels[lvl].size + add > b.target {
+        close_level(inout b, lvl)?
+    }
+    b.levels[lvl].keys.push(key)
+    b.levels[lvl].kids.push(kid)
+    b.levels[lvl].size += add
+    Ok(true)
+}
+
+/// Writes the entries waiting at level `lvl` as one branch and gives it to the level above.
+fn close_level(inout b: Builder, lvl: usize) -> Result[bool, Fault] uses io {
+    let mut node = f.empty_branch()
+    node.keys = b.levels[lvl].keys.copy()
+    node.kids = b.levels[lvl].kids.copy()
+    b.levels[lvl] = Level(List.new(), List.new(), 0)
+    let first = node.keys[0].copy()
+    let p = keep(inout b, f.BRANCH, f.encode(node))?
+    push_child(inout b, lvl + 1, first, p)
+}
+
+fn close_leaf(inout b: Builder) -> Result[bool, Fault] uses io {
+    let node = b.leaf.copy()
+    b.leaf = f.empty_leaf()
+    b.leaf_size = 0
+    let first = node.keys[0].copy()
+    let p = keep(inout b, f.LEAF, f.encode(node))?
+    push_child(inout b, 0, first, p)
+}
+
+/// Adds the next entry (its key above every key added before). A `Stored` value must
+/// already be in the new file: `add_value` puts one there.
+pub(pkg) fn add(inout b: Builder, key: List[u8], ver: u64, val: f.Val) -> Result[bool, Fault] uses io {
+    let add = match val {
+        f.Inline(d) => 17 + key.len() + d.len()
+        f.Stored(_) => 25 + key.len()
+        f.Fresh(_) => 25 + key.len()
+    }
+    if b.leaf.keys.len() >= 1 && f.OVERHEAD + 2 + b.leaf_size + add > b.target { close_leaf(inout b)? }
+    b.leaf.keys.push(key)
+    b.leaf.vers.push(ver)
+    b.leaf.vals.push(val)
+    b.leaf_size += add
+    b.count += 1
+    Ok(true)
+}
+
+/// Writes a value record with these bytes.
+pub(pkg) fn add_value(inout b: Builder, data: List[u8]) -> Result[f.Ptr, Fault] uses io {
+    keep(inout b, f.VALUE, data)
+}
+
+/// Writes the nodes still waiting; the root's place (offset 0 when nothing was added).
+/// The records are in `out` or the file; `flush` writes the rest.
+pub(pkg) fn finish(inout b: Builder) -> Result[f.Ptr, Fault] uses io {
+    if b.leaf.keys.len() > 0 { close_leaf(inout b)? }
+    if b.levels.len() == 0 { return Ok(f.none()) }
+    let mut lvl: usize = 0
+    while true {
+        if lvl + 1 == b.levels.len() && b.levels[lvl].kids.len() == 1 { break }
+        close_level(inout b, lvl)?
+        lvl += 1
+    }
+    Ok(f.Ptr(b.levels[lvl].kids[0].off, b.levels[lvl].kids[0].len))
+}
+
+/// Adds every entry of the tree at `p` (in the file of `s`) to the builder, in key order,
+/// copying long values into the new file.
+pub(pkg) fn copy_tree(s: Source, p: f.Ptr, inout b: Builder) -> Result[bool, Fault] uses io {
+    if p.off == 0 { return Ok(true) }
+    let rec = read_record(s, p)?
+    if rec[0] != f.LEAF && rec[0] != f.BRANCH { return Err(damaged("a record that should be a node is not one", p.off)) }
+    let n = f.count(rec)
+    for i in 0..n {
+        let e = f.entry(rec, i)
+        if rec[0] == f.BRANCH {
+            copy_tree(s, f.branch_child(rec, e), inout b)?
+        } else {
+            let val = f.leaf_value(rec, e)
+            let moved = match val {
+                f.Stored(vp) => {
+                    let data = value_of(s, val)?
+                    f.Stored(add_value(inout b, data)?)
+                }
+                f.Inline(d) => f.Inline(d)
+                f.Fresh(d) => f.Inline(d)
+            }
+            add(inout b, f.key_at(rec, e), f.leaf_version(rec, e), moved)?
+        }
+    }
+    Ok(true)
+}

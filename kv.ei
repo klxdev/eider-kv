@@ -1,0 +1,853 @@
+//! kv: a persistent, embedded, ordered key-value store. Keys and values are byte strings;
+//! keys are kept in bytewise order. README.md has the guarantees, the limits and the file
+//! format; this comment is the map of the API.
+//!
+//! - `open(dir, options())` gives a `Store`: a handle that tasks and threads share (bind
+//!   it, capture it; every copy is the same store). `close()` syncs and releases it.
+//! - Reads: `get`, `version`, `scan` (a `Query`: `all()`, `range(lo, hi)`, `from(lo)`,
+//!   `prefix(p)`, with `.reversed()`, `.limit(n)`, `.after(key)`, `.before(key)`), `cursor`
+//!   for long scans, `len`. `snapshot()` gives a `Snapshot` with the same reads on the
+//!   state of one moment.
+//! - Writes: `put`, `delete`, `put_if`, `delete_if`, and `write(batch)` for several keys
+//!   at once. A write is atomic (all of it or none, also after a crash) and takes one
+//!   version number, the store's sequence, which every item it writes then carries.
+//!   Conditions (`Expect`) compare an item's version: the whole write fails with
+//!   `Conflict` when one does not hold.
+//! - Upkeep: `sync`, `compact`, `check`, `stats`.
+//!
+//! Concurrency: any number of readers, one writer at a time (others wait). A reader never
+//! waits for a writer: it works on the root that was current when it started.
+//!
+//! Capabilities: `fs` (files, fsync, the lock), `io` (reads and writes of descriptors,
+//! random bytes for a new file's salt) and `clock` (`Every(ms)` syncing).
+
+import std.bytes
+import std.fd
+import std.fs
+import std.random
+import std.sync
+import std.time
+import kv.format as f
+import kv.tree
+
+/// The longest key, in bytes. Keys may be empty.
+pub const MAX_KEY: usize = 4096
+/// The longest value, in bytes (4 MiB).
+pub const MAX_VALUE: usize = 4194304
+/// The most operations in one batch.
+pub const MAX_BATCH_OPS: usize = 1024
+/// The most bytes of keys and values in one batch (16 MiB).
+pub const MAX_BATCH_BYTES: usize = 16777216
+
+// ---- errors
+
+/// Why an operation failed.
+/// - `Io`: the operating system refused something (the text says what).
+/// - `Corrupt`: bytes in the file are not what the store wrote (a checksum, a structure).
+/// - `Conflict`: a condition of a write did not hold. `index` is the operation's place in
+///   the batch (0 for `put_if` and `delete_if`), `version` the version its key has now
+///   (0: the key is absent). Nothing was written.
+/// - `Invalid`: an argument is outside the limits (a key too long, a batch too large, a
+///   key twice in one batch, an option out of range).
+/// - `Locked`: another `Store`, in this process or another, has the directory open.
+/// - `Closed`: the store was closed.
+/// - `Failed`: an earlier write or sync failed in a way that leaves the file's state on
+///   disk unknown; the store refuses writes until it is opened again. Reads still work.
+pub type Error =
+    | Io(msg: String)
+    | Corrupt(msg: String)
+    | Conflict(index: usize, version: u64)
+    | Invalid(msg: String)
+    | Locked
+    | Closed
+    | Failed
+
+impl From[tree.Fault] for Error {
+    fn from(value: tree.Fault) -> Error {
+        match value {
+            tree.Disk(m) => Io(m)
+            tree.Damaged(m) => Corrupt(m)
+        }
+    }
+}
+
+impl From[String] for Error {
+    fn from(value: String) -> Error { Io(value) }
+}
+
+impl Show for Error {
+    fn show(self, inout out: String) {
+        match self {
+            Io(m) => {
+                out.push_str("kv: ")
+                out.append(m)
+            }
+            Corrupt(m) => {
+                out.push_str("kv: the file is damaged: ")
+                out.append(m)
+            }
+            Conflict(i, v) => {
+                out.push_str("kv: the condition of operation ")
+                out.append(String.from_int(i as i64))
+                out.push_str(" does not hold (the key's version is ")
+                out.append(String.from_int(v as i64))
+                out.push_str(")")
+            }
+            Invalid(m) => {
+                out.push_str("kv: ")
+                out.append(m)
+            }
+            Locked => out.push_str("kv: the store is open elsewhere (its LOCK file is held)")
+            Closed => out.push_str("kv: the store is closed")
+            Failed => out.push_str("kv: an earlier write failed; open the store again")
+        }
+    }
+}
+
+fn invalid(what: str) -> Error { Invalid(String.from(what)) }
+
+// ---- options
+
+/// When a write is given to fsync.
+/// - `Always`: before the write returns. A write that returned `Ok` survives a crash of
+///   the process and of the machine.
+/// - `Every(ms)`: at a write, when the last fsync was `ms` milliseconds or more ago. No
+///   timer runs: writes after the last fsync stay unsynced until the next write that is
+///   due, `sync()` or `close()`.
+/// - `Never`: only `sync()`, `compact()` and `close()` sync.
+/// With `Every` and `Never` a crash of the machine can lose the writes since the last
+/// fsync. It loses whole writes from the end, never part of one, and never an earlier one.
+pub type Sync = | Always | Every(ms: i64) | Never
+
+/// How to open a store. Start from `options()` and set fields.
+/// - `create`: make the directory and the file when they are missing (else that is an error).
+/// - `sync`: see `Sync`.
+/// - `node_bytes`: the size a tree node may reach before it is split, 256 to 16384. It is
+///   fixed when the file is created (an existing file keeps its own).
+/// - `cache_bytes`: memory for cached tree nodes, shared by all users of the store (0: none).
+/// - `auto_compact`: rewrite the file, during a write, when it has reached
+///   `compact_min_bytes` and less than a third of it is still in use.
+pub type Options = { create: bool, sync: Sync, node_bytes: usize, cache_bytes: usize, auto_compact: bool, compact_min_bytes: u64 }
+
+/// The defaults: create, `Always`, 4096-byte nodes, an 8 MiB cache, compaction from 1 MiB.
+pub fn options() -> Options { Options(true, Always, 4096, 8388608, true, 1048576) }
+
+// ---- reads
+
+/// A value and the version of the write that stored it.
+pub type Item = { value: List[u8], version: u64 }
+
+/// A key with its value and version, from a scan.
+pub type Entry = { key: List[u8], value: List[u8], version: u64 }
+
+/// A range of keys, a direction and a limit, for `scan` and `cursor`: the keys from `lo`
+/// (included) up to `hi` (excluded; no upper end when `bounded` is false), at most `max`
+/// entries, in descending order when `reverse`.
+pub type Query = { lo: List[u8], bounded: bool, hi: List[u8], reverse: bool, max: usize }
+
+const NO_LIMIT: usize = 18446744073709551615
+
+/// Every key.
+pub fn all() -> Query { Query(List.new(), false, List.new(), false, NO_LIMIT) }
+
+/// The keys `k` with `lo <= k < hi`.
+pub fn range(lo: List[u8], hi: List[u8]) -> Query { Query(lo, true, hi, false, NO_LIMIT) }
+
+/// The keys `k` with `lo <= k`.
+pub fn from(lo: List[u8]) -> Query { Query(lo, false, List.new(), false, NO_LIMIT) }
+
+/// The keys that start with `p`.
+pub fn prefix(p: List[u8]) -> Query {
+    // the upper end: `p` with its last byte that is not 255 raised by one, and cut there
+    let mut hi = p.copy()
+    while hi.len() > 0 && hi[hi.len() - 1] == 255 { hi.pop() }
+    if hi.len() == 0 { return Query(p, false, List.new(), false, NO_LIMIT) }
+    let last = hi.len() - 1
+    hi[last] = hi[last] + 1
+    Query(p, true, hi, false, NO_LIMIT)
+}
+
+impl Query {
+    /// The same keys from the highest down.
+    fn reversed(self) -> Query { Query(self.lo, self.bounded, self.hi, !self.reverse, self.max) }
+
+    /// At most `n` entries.
+    fn limit(self, n: usize) -> Query { Query(self.lo, self.bounded, self.hi, self.reverse, n) }
+
+    /// Only the keys above `key`: the next page of an ascending scan that ended at `key`.
+    fn after(self, key: List[u8]) -> Query {
+        // the smallest key above `key` is `key` with a zero byte added
+        let mut next = key.copy()
+        next.push(0)
+        if bytes.compare(next, self.lo) <= 0 { return self }
+        Query(next, self.bounded, self.hi, self.reverse, self.max)
+    }
+
+    /// Only the keys below `key`: the next page of a descending scan that ended at `key`.
+    fn before(self, key: List[u8]) -> Query {
+        if self.bounded && bytes.compare(self.hi, key) <= 0 { return self }
+        Query(self.lo, true, key, self.reverse, self.max)
+    }
+}
+
+// ---- writes
+
+/// A condition on the version a key has when the write is applied.
+/// - `Any`: none.
+/// - `Absent`: the key is not there.
+/// - `Exists`: the key is there.
+/// - `Version(v)`: the key's version is `v`. `Version(0)` is `Absent`, so the version a
+///   read returned (0 for a missing key) can be given back as it is.
+pub type Expect = | Any | Absent | Exists | Version(v: u64)
+
+/// What an operation of a batch does to its key: `Check` only tests the condition.
+pub type Action = | Put(value: List[u8]) | Delete | Check
+
+pub type Op = { key: List[u8], action: Action, expect: Expect }
+
+/// Operations that are applied together or not at all. A key may appear once.
+pub type Batch = { ops: List[Op] }
+
+pub fn batch() -> Batch { Batch(List.new()) }
+
+impl Batch {
+    fn put(inout self, key: List[u8], value: List[u8]) { self.ops.push(Op(key, Put(value), Any)) }
+
+    fn put_if(inout self, key: List[u8], value: List[u8], e: Expect) { self.ops.push(Op(key, Put(value), e)) }
+
+    /// Removes the key; a key that is not there is not an error.
+    fn delete(inout self, key: List[u8]) { self.ops.push(Op(key, Delete, Any)) }
+
+    fn delete_if(inout self, key: List[u8], e: Expect) { self.ops.push(Op(key, Delete, e)) }
+
+    /// Writes nothing for `key`, but the batch fails unless `e` holds for it.
+    fn check(inout self, key: List[u8], e: Expect) { self.ops.push(Op(key, Check, e)) }
+
+    fn len(self) -> usize { self.ops.len() }
+}
+
+// ---- the store
+
+/// The open file. `own` closes the descriptor when the last holder of the handle goes
+/// (a Mutex is the handle type that is counted across threads; it is never locked), so a
+/// snapshot keeps the file of its moment readable after a compaction replaced it.
+type File = { fd: i32, own: Mutex[fd.Owned] }
+
+fn file_of(n: i32) -> File { File(n, Mutex.new(fd.own(n))) }
+
+/// The committed state readers start from. Replaced as a whole by each write.
+type Meta = { file: File, gen: u64, root: f.Ptr, seq: u64, count: u64, live: u64, size: u64, open: bool, compact_errors: u64 }
+
+/// What the one writer keeps: the end of the file, the offset up to which it was given to
+/// fsync, the last commit record's offset, the time of the last fsync, and whether a
+/// failed write left the file in an unknown state.
+type Writer = { end: u64, synced: u64, prev: u64, last_sync: i64, failed: bool }
+
+type Config = { dir: List[u8], node_bytes: usize, inline_max: usize, salt: u64, sync: Sync, auto_compact: bool, compact_min: u64 }
+
+/// An open store. A handle: binding it, passing it and capturing it in a spawned closure
+/// all give the same store.
+pub type Store = { meta: Mutex[Meta], writer: sync.Lock[Writer], cache: tree.Cache, cfg: Config, lockfile: Mutex[fd.Owned] }
+
+/// The state of a store at one moment: the reads of `Store`, unaffected by later writes.
+/// It costs nothing to keep except after a compaction, when it keeps the replaced file's
+/// disk space until it is dropped. It stays usable after the store is closed.
+pub type Snapshot = { file: File, src: tree.Source, root: f.Ptr, seq: u64, count: u64 }
+
+/// What `stats` reports: the sequence (the version of the last write), the number of
+/// entries, the file's size, the bytes of it that the current tree uses, how often the
+/// file was compacted since it was opened, and how often an automatic compaction failed.
+pub type Stats = { sequence: u64, entries: u64, file_bytes: u64, live_bytes: u64, compactions: u64, compact_errors: u64 }
+
+/// What `check` found in a sound store: the records it read and the tree's height.
+pub type Report = { nodes: u64, values: u64, entries: u64, bytes: u64, height: usize }
+
+fn child(dir: List[u8], name: str) -> List[u8] { fs.join(dir, name.bytes()) }
+
+fn sync_dir(dir: List[u8]) -> Result[bool, Error] uses fs, io {
+    let d = fd.open(dir, fd.READ | fd.DIRECTORY, 0)?
+    let r = fd.sync(d)
+    let c = fd.close(d)
+    r?
+    Ok(true)
+}
+
+/// Opens the store in the directory `dir`, creating it when `opts.create` says so. The
+/// directory holds the file `data` and a `LOCK` file that keeps a second `open` out
+/// (`Locked`). Recovery runs here: the file is cut back to its last complete write.
+pub fn open(dir: List[u8], opts: Options) -> Result[Store, Error] uses fs, io, clock {
+    if opts.node_bytes < 256 || opts.node_bytes > 16384 { return Err(invalid("node_bytes must be 256 to 16384")) }
+    match opts.sync {
+        Every(ms) => {
+            if ms < 0 { return Err(invalid("Every(ms) needs ms >= 0")) }
+        }
+        Always => {}
+        Never => {}
+    }
+    if !fs.is_dir(dir) {
+        if !opts.create { return Err(Io(String.from("no store: the directory does not exist"))) }
+        fs.mkdir_all(dir)?
+    }
+    let lf = fd.open(child(dir, "LOCK"), fd.READ_WRITE | fd.CREATE, 420)?
+    // from here on the descriptor closes, and the lock goes, on every way out
+    let lockfile = Mutex.new(fd.own(lf))
+    if !fd.lock(lf, true, false)? { return Err(Locked) }
+    // an interrupted compaction leaves its unfinished file behind
+    fs.remove_all(child(dir, "data.tmp"))?
+    let path = child(dir, "data")
+    if !opts.create && !fs.exists(path) { return Err(Io(String.from("no store: the directory has no data file"))) }
+    let n = fd.open(path, fd.READ_WRITE | fd.CREATE, 420)?
+    let file = file_of(n)
+    let mut size = fd.stat(n)?.size as u64
+    let mut head = f.Header(opts.node_bytes, 0)
+    if size < f.HEADER_LEN {
+        // a new file, or one whose creation was interrupted: nothing was ever written to it
+        head.salt = random.next_u64()?
+        fd.truncate(n, 0)?
+        tree.write_exact(n, f.encode_header(head.node_bytes, head.salt), 0)?
+        fd.sync(n)?
+        sync_dir(dir)?
+        size = f.HEADER_LEN
+    } else {
+        match f.decode_header(tree.read_exact(n, 0, 64)?) {
+            Ok(h) => { head = h }
+            Err(why) => { return Err(Corrupt(String.from(why))) }
+        }
+        if head.node_bytes < 256 || head.node_bytes > 16384 { return Err(Corrupt(String.from("the header's node size is out of range"))) }
+    }
+    let cache = tree.cache(opts.cache_bytes / head.node_bytes)
+    let src = tree.Source(n, 1, head.salt, tree.cache(0))
+    let found = recover(src, size)?
+    let end = if found.at == 0 { f.HEADER_LEN } else { found.at + f.COMMIT_LEN }
+    if end < size { fd.truncate(n, end as i64)? }
+    // what recovery kept is on disk before anything is added to it
+    fd.sync(n)?
+    let c = found.c
+    let cfg = Config(dir, head.node_bytes, head.node_bytes / 8, head.salt, opts.sync, opts.auto_compact, opts.compact_min_bytes)
+    let meta = Meta(file, 1, c.root, c.seq, c.count, c.live, end, true, 0)
+    let w = Writer(end, end, found.at, time.mono_ns(), false)
+    Ok(Store(Mutex.new(meta), sync.lock(w), cache, cfg, lockfile))
+}
+
+// ---- recovery
+//
+// The state of a store is its last commit record. After a crash the end of the file may
+// hold part of a block, or blocks of which some bytes never reached the disk. Recovery
+// finds the last commit record whose block is whole (every record's sum, then the commit's
+// sum over those sums), and requires the same of every block before it that was written
+// after the last fsync that commit knows of (`durable`): a file system may keep a later
+// block and lose an earlier one that was not synced. A commit that fails this is passed
+// over and the search goes on before it.
+
+/// A commit record and its offset (0: the file has none, the store is empty).
+type Found = { at: u64, c: f.Commit }
+
+fn no_commit() -> Found { Found(0, f.Commit(0, f.none(), 0, 0, f.HEADER_LEN, 0, f.HEADER_LEN)) }
+
+fn recover(src: tree.Source, size: u64) -> Result[Found, Error] uses io {
+    let mut limit = size.copy()
+    while true {
+        let cand = last_commit(src, limit)?
+        if cand.at == 0 { return Ok(cand) }
+        let mut whole = true
+        let mut start = cand.c.block_start
+        let mut prev = cand.c.prev
+        // if the chain breaks, no commit from the break up to the candidate can be used
+        limit = cand.at + f.COMMIT_LEN - 1
+        while start > cand.c.durable {
+            if prev == 0 || prev + f.COMMIT_LEN != start {
+                whole = false
+                break
+            }
+            match commit_at(src, prev)? {
+                Some(c) => {
+                    start = c.block_start
+                    prev = c.prev
+                }
+                None => {
+                    whole = false
+                    limit = prev + f.COMMIT_LEN - 1
+                    break
+                }
+            }
+        }
+        if whole { return Ok(cand) }
+    }
+    Ok(no_commit())
+}
+
+const SCAN: u64 = 65536
+
+/// The last commit record that ends at or before `limit` and whose block is whole.
+fn last_commit(src: tree.Source, limit: u64) -> Result[Found, Error] uses io {
+    let mark = f.end_mark()
+    let floor = f.HEADER_LEN + f.COMMIT_LEN
+    let mut hi = limit.copy()
+    while hi >= floor {
+        // end marks that end in (lo, hi]; a mark may begin up to 7 bytes before lo
+        let lo = if hi - f.HEADER_LEN > SCAN { hi - SCAN } else { f.HEADER_LEN }
+        let from = if lo >= f.HEADER_LEN + 7 { lo - 7 } else { f.HEADER_LEN }
+        let buf = tree.read_exact(src.fd, from, (hi - from) as usize)?
+        let mut i = buf.len()
+        while i >= 8 {
+            if buf[i - 1] == mark[7] && buf[i - 2] == mark[6] && buf[i - 8] == mark[0] {
+                let end = from + (i as u64)
+                if end >= floor {
+                    match commit_at(src, end - f.COMMIT_LEN)? {
+                        Some(c) => { return Ok(Found(end - f.COMMIT_LEN, c)) }
+                        None => {}
+                    }
+                }
+            }
+            i -= 1
+        }
+        if lo == f.HEADER_LEN { break }
+        hi = lo
+    }
+    Ok(no_commit())
+}
+
+/// The commit record at `at`, if there is one there and its block is whole.
+fn commit_at(src: tree.Source, at: u64) -> Result[Option[f.Commit], Error] uses io {
+    let rec = tree.read_exact(src.fd, at, f.COMMIT_LEN as usize)?
+    let c = match f.decode_commit(rec) {
+        Some(c) => c
+        None => { return Ok(None) }
+    }
+    if c.block_start < f.HEADER_LEN || c.block_start > at || c.durable > c.block_start || c.durable < f.HEADER_LEN { return Ok(None) }
+    if c.prev != 0 && c.prev + f.COMMIT_LEN > c.block_start { return Ok(None) }
+    if c.root.off != 0 && (c.root.off < f.HEADER_LEN || c.root.off + (c.root.len as u64) > at) { return Ok(None) }
+    // the block's records, one after the other, must end exactly at the commit record
+    let mut sums: List[u8] = List.new()
+    let mut pos = c.block_start
+    let mut buf: List[u8] = List.new()
+    let mut buf_at: u64 = 0
+    while pos < at {
+        if at - pos < (f.OVERHEAD as u64) { return Ok(None) }
+        if pos < buf_at || pos + 5 > buf_at + (buf.len() as u64) {
+            let want = if at - pos > SCAN { SCAN } else { at - pos }
+            buf = tree.read_exact(src.fd, pos, want as usize)?
+            buf_at = pos
+            if buf.len() < 5 { return Ok(None) }
+        }
+        let o = (pos - buf_at) as usize
+        let kind = buf[o]
+        let total = f.get32(buf, o + 1) + (f.OVERHEAD as u64)
+        if (kind != f.LEAF && kind != f.BRANCH && kind != f.VALUE) || total > at - pos { return Ok(None) }
+        if o + (total as usize) > buf.len() {
+            buf = tree.read_exact(src.fd, pos, total as usize)?
+            buf_at = pos
+            if (buf.len() as u64) < total { return Ok(None) }
+        }
+        let o2 = (pos - buf_at) as usize
+        let body = o2 + (total as usize) - 8
+        let sum = f.get64(buf, body)
+        if f.xxh64(buf, o2, body, src.salt ^ pos) != sum { return Ok(None) }
+        f.put64(inout sums, sum)
+        pos += total
+    }
+    if f.commit_sum(rec, sums, at, src.salt) != f.get64(rec, 65) { return Ok(None) }
+    Ok(Some(c))
+}
+
+// ---- reading
+
+fn hit_entry(src: tree.Source, h: tree.Hit) -> Result[Entry, Error] uses io {
+    Ok(Entry(h.key, tree.value_of(src, h.val)?, h.ver))
+}
+
+fn span(q: Query) -> tree.Span { tree.Span(q.lo, q.bounded, q.hi, q.reverse, q.max) }
+
+impl Snapshot {
+    /// The value and version of `key`, or `None`.
+    fn get(self, key: List[u8]) -> Result[Option[Item], Error] uses io {
+        match tree.find(self.src, self.root, key)? {
+            Some(h) => Ok(Some(Item(tree.value_of(self.src, h.val)?, h.ver)))
+            None => Ok(None)
+        }
+    }
+
+    /// The version of `key` (0: the key is absent), without reading its value.
+    fn version(self, key: List[u8]) -> Result[u64, Error] uses io {
+        match tree.find(self.src, self.root, key)? {
+            Some(h) => Ok(h.ver)
+            None => Ok(0)
+        }
+    }
+
+    /// The entries `q` selects, as a List. Give `q` a limit unless the range is known to
+    /// be small: the whole result is in memory (`cursor` reads a range piece by piece).
+    fn scan(self, q: Query) -> Result[List[Entry], Error] uses io {
+        let mut hits: List[tree.Hit] = List.new()
+        tree.walk(self.src, self.root, span(q), inout hits)?
+        let mut out: List[Entry] = List.new()
+        for h in hits { out.push(hit_entry(self.src, h)?) }
+        Ok(out)
+    }
+
+    /// The entries `q` selects, one at a time (`Cursor.next`).
+    fn cursor(self, q: Query) -> Cursor { Cursor(self, q, List.new(), 0, false) }
+
+    /// The number of entries.
+    fn len(self) -> u64 { self.count }
+
+    /// The store's sequence at the snapshot: the version of the last write it contains.
+    fn sequence(self) -> u64 { self.seq }
+}
+
+/// A scan in progress over a snapshot: `next()` gives the entries in the query's order
+/// and `None` after the last. It reads `PAGE` entries at a time, so its memory does not
+/// grow with the range.
+pub type Cursor = { snap: Snapshot, q: Query, page: List[Entry], at: usize, done: bool }
+
+const PAGE: usize = 64
+
+impl Cursor {
+    fn next(inout self) -> Result[Option[Entry], Error] uses io {
+        if self.at == self.page.len() {
+            if self.done || self.q.max == 0 { return Ok(None) }
+            let want = if self.q.max < PAGE { self.q.max } else { PAGE }
+            self.page = self.snap.scan(self.q.limit(want))?
+            self.at = 0
+            let got = self.page.len()
+            if got < want { self.done = true }
+            if got == 0 { return Ok(None) }
+            let last = self.page[got - 1].key.copy()
+            let left = if self.q.max == NO_LIMIT { NO_LIMIT } else { self.q.max - got }
+            let rest = if self.q.reverse { self.q.before(last) } else { self.q.after(last) }
+            self.q = rest.limit(left)
+        }
+        let e = self.page[self.at].copy()
+        self.at += 1
+        Ok(Some(e))
+    }
+}
+
+fn source(st: Store, m: Meta) -> tree.Source { tree.Source(m.file.fd, m.gen, st.cfg.salt, st.cache) }
+
+fn check_op(op: Op) -> Result[usize, Error] {
+    if op.key.len() > MAX_KEY { return Err(invalid("a key is longer than 4096 bytes")) }
+    match op.action {
+        Put(v) => {
+            if v.len() > MAX_VALUE { return Err(invalid("a value is longer than 4 MiB")) }
+            Ok(op.key.len() + v.len())
+        }
+        Delete => Ok(op.key.len())
+        Check => Ok(op.key.len())
+    }
+}
+
+fn holds(e: Expect, cur: u64) -> bool {
+    match e {
+        Any => true
+        Absent => cur == 0
+        Exists => cur != 0
+        Version(v) => cur == v
+    }
+}
+
+/// What a write did: the store's sequence after it, and how many keys it changed.
+type Done = { seq: u64, changes: usize }
+
+fn apply(st: Store, b: Batch) -> Result[Done, Error] uses io, fs, clock {
+    if b.ops.len() > MAX_BATCH_OPS { return Err(invalid("a batch has more than 1024 operations")) }
+    let mut total: usize = 0
+    let mut seen: Map[List[u8], bool] = Map.new()
+    for op in b.ops {
+        total += check_op(op)?
+        if seen.contains(op.key) { return Err(invalid("a key is in the batch twice")) }
+        seen.insert(op.key, true)
+    }
+    if total > MAX_BATCH_BYTES { return Err(invalid("a batch's keys and values are more than 16 MiB")) }
+    let ops = b.ops
+    st.writer.modify(|inout w: Writer| -> Result[Done, Error] { commit(st, inout w, ops) })
+}
+
+impl Store {
+    /// The current state as a `Snapshot`.
+    fn snapshot(self) -> Result[Snapshot, Error] {
+        let m = self.meta.get()
+        if !m.open { return Err(Closed) }
+        Ok(Snapshot(m.file, source(self, m), m.root, m.seq, m.count))
+    }
+
+    /// The value and version of `key`, or `None`.
+    fn get(self, key: List[u8]) -> Result[Option[Item], Error] uses io { self.snapshot()?.get(key) }
+
+    /// The version of `key` (0: the key is absent), without reading its value.
+    fn version(self, key: List[u8]) -> Result[u64, Error] uses io { self.snapshot()?.version(key) }
+
+    /// The entries `q` selects, from one consistent state. See `Snapshot.scan`.
+    fn scan(self, q: Query) -> Result[List[Entry], Error] uses io { self.snapshot()?.scan(q) }
+
+    /// A cursor over the current state.
+    fn cursor(self, q: Query) -> Result[Cursor, Error] { Ok(self.snapshot()?.cursor(q)) }
+
+    /// The number of entries.
+    fn len(self) -> Result[u64, Error] { Ok(self.snapshot()?.count) }
+
+    /// Applies the batch: every operation or, when a condition does not hold or an error
+    /// occurs, none. The result is the version the written items now have (the store's new
+    /// sequence). A batch that changes nothing (only checks, or deletes of absent keys)
+    /// writes nothing and returns the current sequence.
+    fn write(self, b: Batch) -> Result[u64, Error] uses io, fs, clock { Ok(apply(self, b)?.seq) }
+
+    /// Sets `key` to `value`; the item's new version.
+    fn put(self, key: List[u8], value: List[u8]) -> Result[u64, Error] uses io, fs, clock {
+        let mut b = batch()
+        b.put(key, value)
+        self.write(b)
+    }
+
+    /// Sets `key` to `value` if `e` holds for the key, else `Conflict`.
+    fn put_if(self, key: List[u8], value: List[u8], e: Expect) -> Result[u64, Error] uses io, fs, clock {
+        let mut b = batch()
+        b.put_if(key, value, e)
+        self.write(b)
+    }
+
+    /// Removes `key`; whether it was there.
+    fn delete(self, key: List[u8]) -> Result[bool, Error] uses io, fs, clock {
+        let mut b = batch()
+        b.delete(key)
+        Ok(apply(self, b)?.changes > 0)
+    }
+
+    /// Removes `key` if `e` holds for it, else `Conflict`; whether it was there.
+    fn delete_if(self, key: List[u8], e: Expect) -> Result[bool, Error] uses io, fs, clock {
+        let mut b = batch()
+        b.delete_if(key, e)
+        Ok(apply(self, b)?.changes > 0)
+    }
+
+    /// The version of the last write.
+    fn sequence(self) -> Result[u64, Error] { Ok(self.snapshot()?.seq) }
+
+    /// Gives every write so far to fsync. For `Every` and `Never`; with `Always` there is
+    /// nothing left to do.
+    fn sync(self) -> Result[bool, Error] uses io, fs, clock {
+        let st = self
+        self.writer.modify(|inout w: Writer| -> Result[bool, Error] { sync_now(st, inout w) })
+    }
+
+    /// Rewrites the file so that it holds only the current tree, in full nodes, and
+    /// replaces the old file with it. Writers wait meanwhile; readers do not. The time and
+    /// the bytes written grow with the size of the store.
+    fn compact(self) -> Result[bool, Error] uses io, fs, clock {
+        let st = self
+        self.writer.modify(|inout w: Writer| -> Result[bool, Error] { compact_now(st, inout w) })
+    }
+
+    /// Reads the whole current tree from the file and verifies it: every record's checksum,
+    /// the order of the keys, the shape of the tree, and the counts the last commit holds.
+    /// `Corrupt` says what is wrong.
+    fn check(self) -> Result[Report, Error] uses io {
+        let m = self.meta.get()
+        if !m.open { return Err(Closed) }
+        let mut a = tree.audit_new()
+        if m.root.off != 0 { tree.audit(source(self, m), m.root, 1, None, None, inout a)? }
+        if a.entries != m.count { return Err(Corrupt(String.from("the tree does not hold the number of entries its commit names"))) }
+        if a.bytes != m.live { return Err(Corrupt(String.from("the tree does not take the bytes its commit names"))) }
+        Ok(Report(a.nodes, a.values, a.entries, a.bytes, a.height))
+    }
+
+    fn stats(self) -> Result[Stats, Error] {
+        let m = self.meta.get()
+        if !m.open { return Err(Closed) }
+        Ok(Stats(m.seq, m.count, m.size, m.live, m.gen - 1, m.compact_errors))
+    }
+
+    /// Syncs, then releases the file and the lock. Every later call on the store (from any
+    /// holder of the handle) returns `Closed`; a second `close` does too.
+    fn close(self) -> Result[bool, Error] uses io, fs, clock {
+        let st = self
+        self.writer.modify(|inout w: Writer| -> Result[bool, Error] {
+            let m = st.meta.get()
+            if !m.open { return Err(Closed) }
+            let r = if w.failed { Ok(true) } else { sync_now(st, inout w) }
+            st.meta.set(Meta(file_of(-1), m.gen, m.root, m.seq, m.count, m.live, m.size, false, m.compact_errors))
+            st.lockfile.set(fd.own(-1))
+            r
+        })
+    }
+}
+
+// ---- the writer (everything below runs with the writer lock held)
+
+fn sync_now(st: Store, inout w: Writer) -> Result[bool, Error] uses io, fs, clock {
+    let m = st.meta.get()
+    if !m.open { return Err(Closed) }
+    if w.failed { return Err(Failed) }
+    if w.synced == w.end { return Ok(true) }
+    match fd.sync_data(m.file.fd) {
+        Ok(_) => {}
+        Err(e) => {
+            // what the disk holds is unknown now; a later fsync that succeeds would not say
+            w.failed = true
+            return Err(Io(e))
+        }
+    }
+    w.synced = w.end
+    w.last_sync = time.mono_ns()
+    Ok(true)
+}
+
+fn commit(st: Store, inout w: Writer, ops: List[Op]) -> Result[Done, Error] uses io, fs, clock {
+    let m = st.meta.get()
+    if !m.open { return Err(Closed) }
+    if w.failed { return Err(Failed) }
+    let src = source(st, m)
+    // the conditions, against the state before the batch (a key is in a batch once)
+    let mut present: List[bool] = List.new()
+    let mut changes: usize = 0
+    for i in 0..ops.len() {
+        let cur = match tree.find(src, m.root, ops[i].key)? {
+            Some(h) => h.ver
+            None => 0
+        }
+        if !holds(ops[i].expect, cur) { return Err(Conflict(i, cur)) }
+        present.push(cur != 0)
+        match ops[i].action {
+            Put(_) => { changes += 1 }
+            Delete => {
+                if cur != 0 { changes += 1 }
+            }
+            Check => {}
+        }
+    }
+    if changes == 0 { return Ok(Done(m.seq, 0)) }
+    let seq = m.seq + 1
+    let mut t = tree.txn(m.root, m.count, m.live, st.cfg.node_bytes, st.cfg.inline_max)
+    for i in 0..ops.len() {
+        match ops[i].action {
+            Put(v) => { tree.put(inout t, src, ops[i].key, v, seq)? }
+            Delete => {
+                if present[i] { tree.remove(inout t, src, ops[i].key)? }
+            }
+            Check => {}
+        }
+    }
+    // one block: the new records, then the commit record that makes them the state
+    let mut b = tree.block(w.end, st.cfg.salt)
+    let root = tree.emit_root(inout t, inout b)
+    let at = w.end + (b.out.len() as u64)
+    b.out.extend(f.encode_commit(f.Commit(seq, root, t.count, t.live, w.end, w.prev, w.synced), b.sums, at, st.cfg.salt))
+    let end = w.end + (b.out.len() as u64)
+    match tree.write_exact(m.file.fd, b.out, w.end) {
+        Ok(_) => {}
+        Err(e) => {
+            // take back what was written of the block; if that fails too, stop writing
+            match fd.truncate(m.file.fd, w.end as i64) {
+                Ok(_) => {}
+                Err(_) => { w.failed = true }
+            }
+            return Err(Error.from(e))
+        }
+    }
+    let now = time.mono_ns()
+    let due = match st.cfg.sync {
+        Always => true
+        Every(ms) => now - w.last_sync >= ms * 1000000
+        Never => false
+    }
+    if due {
+        match fd.sync_data(m.file.fd) {
+            Ok(_) => {}
+            Err(e) => {
+                w.failed = true
+                let undone = fd.truncate(m.file.fd, w.end as i64)
+                return Err(Io(e))
+            }
+        }
+        w.synced = end
+        w.last_sync = now
+    }
+    w.prev = at
+    w.end = end
+    let mut errors = m.compact_errors
+    st.meta.set(Meta(m.file, m.gen, root, seq, t.count, t.live, end, true, errors))
+    if st.cfg.auto_compact && end >= st.cfg.compact_min && end / 3 > t.live {
+        match compact_now(st, inout w) {
+            Ok(_) => {}
+            Err(_) => {
+                // the write itself is done; the failure is counted (`stats`) and the next
+                // write tries again
+                errors += 1
+                let cur = st.meta.get()
+                st.meta.set(Meta(cur.file, cur.gen, cur.root, cur.seq, cur.count, cur.live, cur.size, cur.open, errors))
+            }
+        }
+    }
+    Ok(Done(seq, changes))
+}
+
+/// Writes the current tree into `data.tmp`, syncs it, renames it over `data` and makes it
+/// the store's file. The new file's one commit record carries the same sequence: the
+/// entries and their versions are unchanged.
+fn compact_now(st: Store, inout w: Writer) -> Result[bool, Error] uses io, fs, clock {
+    let m = st.meta.get()
+    if !m.open { return Err(Closed) }
+    if w.failed { return Err(Failed) }
+    let tmp = child(st.cfg.dir, "data.tmp")
+    let path = child(st.cfg.dir, "data")
+    let n = fd.open(tmp, fd.READ_WRITE | fd.CREATE | fd.TRUNCATE, 420)?
+    let res = rebuild(st, m, n)
+    // closed before the rename: the store's descriptor for the new file is opened under
+    // its final name (some network file systems lose track of a file that is renamed
+    // while it is open)
+    let closed = fd.close(n)
+    let built = match res {
+        Ok(c) => c
+        Err(e) => {
+            let gone = fs.remove_all(tmp)
+            return Err(e)
+        }
+    }
+    match fs.rename(tmp, path) {
+        Ok(_) => {}
+        Err(e) => {
+            let gone = fs.remove_all(tmp)
+            return Err(Io(e))
+        }
+    }
+    let file = match fd.open(path, fd.READ_WRITE, 420) {
+        Ok(n2) => file_of(n2)
+        Err(e) => {
+            // the old file has lost its name and the new one cannot be opened: reads go
+            // on from the old one, writes would be lost with it
+            w.failed = true
+            return Err(Io(e))
+        }
+    }
+    let end = built.at + f.COMMIT_LEN
+    w.end = end
+    w.synced = end
+    w.prev = built.at
+    w.last_sync = time.mono_ns()
+    st.meta.set(Meta(file, m.gen + 1, built.c.root, m.seq, m.count, built.c.live, end, true, m.compact_errors))
+    match sync_dir(st.cfg.dir) {
+        Ok(_) => Ok(true)
+        Err(e) => {
+            // the new file has the name, but the rename may not survive a crash: a write
+            // added now could be lost with it
+            w.failed = true
+            Err(e)
+        }
+    }
+}
+
+fn rebuild(st: Store, m: Meta, n: i32) -> Result[Found, Error] uses io, fs {
+    tree.write_exact(n, f.encode_header(st.cfg.node_bytes, st.cfg.salt), 0)?
+    let mut b = tree.builder(n, f.HEADER_LEN, st.cfg.salt, st.cfg.node_bytes)
+    // read the old file directly: the cache is for lookups
+    let src = tree.Source(m.file.fd, m.gen, st.cfg.salt, tree.cache(0))
+    tree.copy_tree(src, m.root, inout b)?
+    let root = tree.finish(inout b)?
+    tree.flush(inout b)?
+    if b.count != m.count { return Err(Corrupt(String.from("the tree does not hold the number of entries its commit names"))) }
+    let at = b.pos
+    let c = f.Commit(m.seq, root, b.count, b.live, at, 0, at)
+    tree.write_exact(n, f.encode_commit(c, List.new(), at, st.cfg.salt), at)?
+    fd.sync(n)?
+    Ok(Found(at, c))
+}

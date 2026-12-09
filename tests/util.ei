@@ -1,0 +1,147 @@
+//! Helpers of the tests: a deterministic random number generator, a store's directory
+//! under target/, and a model of the store (a sorted List) to compare it with.
+
+import std.bytes
+import std.env
+import std.fs
+import kv
+
+pub type Rng = { s: u64 }
+
+pub fn rng(seed: u64) -> Rng { Rng(seed *% 2654435769 +% 88172645463325252) }
+
+impl Rng {
+    /// xorshift64*
+    fn next(inout self) -> u64 {
+        let mut x = self.s
+        x = x ^ (x >> 12)
+        x = x ^ (x << 25)
+        x = x ^ (x >> 27)
+        self.s = x
+        x *% 2685821657736338717
+    }
+
+    /// A number below `n`.
+    fn below(inout self, n: u64) -> u64 { (self.next() >> 11) % n }
+
+    fn bytes(inout self, n: usize) -> List[u8] {
+        let mut out: List[u8] = List.new()
+        for i in 0..n { out.push((97 + self.below(26)) as u8) }
+        out
+    }
+}
+
+/// An empty directory for a test's store: `$KV_TEST_DIR/<name>` when that variable is set
+/// (to put the files on another file system), else `target/<name>`.
+pub fn fresh(name: str) -> List[u8] uses fs, io {
+    let base = match env.get("KV_TEST_DIR".bytes()) {
+        Some(d) => if d.len() > 0 { d } else { "target".bytes() }
+        None => "target".bytes()
+    }
+    let dir = fs.join(base, name.bytes())
+    let _ = fs.remove_all(dir)
+    let made = fs.mkdir_all(dir)
+    dir
+}
+
+pub fn text(b: List[u8]) -> String {
+    match String.from_bytes(b) {
+        Ok(s) => s
+        Err(_) => String.from("<bytes>")
+    }
+}
+
+/// "k" and `n` in `width` digits.
+pub fn key(n: u64, width: usize) -> List[u8] {
+    let d = bytes.from_u64(n)
+    let mut out = "k".bytes()
+    let mut i = d.len()
+    while i < width {
+        out.push(48)
+        i += 1
+    }
+    out.extend(d)
+    out
+}
+
+/// What a store should hold: entries in key order.
+pub type Model = { items: List[kv.Entry] }
+
+pub fn model() -> Model { Model(List.new()) }
+
+impl Model {
+    // the index of the first entry whose key is not below `k`
+    fn at(self, k: List[u8]) -> usize {
+        let mut lo: usize = 0
+        let mut hi = self.items.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if bytes.compare(self.items[mid].key, k) < 0 { lo = mid + 1 } else { hi = mid }
+        }
+        lo
+    }
+
+    fn version(self, k: List[u8]) -> u64 {
+        let i = self.at(k)
+        if i < self.items.len() && bytes.eq(self.items[i].key, k) { return self.items[i].version }
+        0
+    }
+
+    fn get(self, k: List[u8]) -> Option[kv.Item] {
+        let i = self.at(k)
+        if i < self.items.len() && bytes.eq(self.items[i].key, k) { return Some(kv.Item(self.items[i].value, self.items[i].version)) }
+        None
+    }
+
+    fn put(inout self, k: List[u8], v: List[u8], ver: u64) {
+        let i = self.at(k)
+        if i < self.items.len() && bytes.eq(self.items[i].key, k) {
+            self.items[i] = kv.Entry(k, v, ver)
+        } else {
+            self.items.insert(i, kv.Entry(k, v, ver))
+        }
+    }
+
+    fn delete(inout self, k: List[u8]) -> bool {
+        let i = self.at(k)
+        if i < self.items.len() && bytes.eq(self.items[i].key, k) {
+            self.items.remove(i)
+            return true
+        }
+        false
+    }
+
+    /// What `scan(q)` must return.
+    fn scan(self, q: kv.Query) -> List[kv.Entry] {
+        let mut out: List[kv.Entry] = List.new()
+        let n = self.items.len()
+        for j in 0..n {
+            let i = if q.reverse { n - 1 - j } else { j }
+            if out.len() >= q.max { break }
+            let k = self.items[i].key
+            if bytes.compare(k, q.lo) < 0 { continue }
+            if q.bounded && bytes.compare(k, q.hi) >= 0 { continue }
+            out.push(self.items[i])
+        }
+        out
+    }
+}
+
+/// Whether the store holds exactly the model's entries (keys, values and versions), by a
+/// full scan in both directions and its entry count.
+pub fn same(st: kv.Store, m: Model) -> bool uses io {
+    let fwd = match st.scan(kv.all()) {
+        Ok(x) => x
+        Err(_) => { return false }
+    }
+    if fwd != m.items { return false }
+    let back = match st.scan(kv.all().reversed()) {
+        Ok(x) => x
+        Err(_) => { return false }
+    }
+    if back != m.scan(kv.all().reversed()) { return false }
+    match st.len() {
+        Ok(n) => n == (m.items.len() as u64)
+        Err(_) => false
+    }
+}

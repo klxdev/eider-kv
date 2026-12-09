@@ -1,0 +1,187 @@
+//! A deterministic pseudo-random workload against a model. Each round writes one batch
+//! (puts, deletes, conditional writes that hold and that do not, checks) to the store and
+//! to a sorted List, then compares lookups and scans; at intervals it compares everything,
+//! verifies the file, reopens the store, compacts it, and compares a snapshot taken
+//! earlier with the model of that moment. Run with small nodes (deep trees, every value
+//! over 32 bytes in a record of its own) and with the defaults.
+
+import std.bytes
+import std.fs
+import kv
+import kv.tests.util as util
+
+type Tally = { writes: u64, conflicts: u64, gets: u64, scans: u64, reopens: u64, compactions: u64, checks: u64, bad: u64 }
+
+fn pick_key(inout r: util.Rng, space: u64) -> List[u8] {
+    let n = r.below(space)
+    let mut k = util.key(n, 5)
+    // some keys are long, and the length depends only on the key's number
+    if n % 7 == 0 { for i in 0..(n % 60) { k.push(120) } }
+    k
+}
+
+fn pick_value(inout r: util.Rng) -> List[u8] {
+    let c = r.below(100)
+    if c < 5 { return List.new() }
+    if c < 70 { return r.bytes(r.below(40) as usize) }
+    if c < 95 { return r.bytes(40 + (r.below(700) as usize)) }
+    r.bytes(2000 + (r.below(6000) as usize))
+}
+
+fn pick_query(inout r: util.Rng, space: u64) -> kv.Query {
+    let c = r.below(5)
+    let mut q = kv.all()
+    if c == 1 { q = kv.from(pick_key(inout r, space)) }
+    if c == 2 {
+        let a = pick_key(inout r, space)
+        let b = pick_key(inout r, space)
+        q = if bytes.compare(a, b) <= 0 { kv.range(a, b) } else { kv.range(b, a) }
+    }
+    if c == 3 { q = kv.prefix(util.key(r.below(space / 10 + 1), 4)) }
+    if c == 4 { q = kv.range(pick_key(inout r, space), pick_key(inout r, space)) }
+    if r.below(2) == 0 { q = q.reversed() }
+    if r.below(3) > 0 { q = q.limit(r.below(40) as usize) }
+    q
+}
+
+fn run(name: str, seed: u64, rounds: u64, space: u64, node_bytes: usize, cache_bytes: usize) uses io, fs, clock {
+    let dir = util.fresh(name)
+    let mut opts = kv.options()
+    opts.node_bytes = node_bytes
+    opts.cache_bytes = cache_bytes
+    opts.sync = kv.Never
+    opts.auto_compact = false
+    let mut st = kv.open(dir, opts).unwrap()
+    let mut m = util.model()
+    let mut r = util.rng(seed)
+    let mut t = Tally(0, 0, 0, 0, 0, 0, 0, 0)
+    let mut snap = st.snapshot().unwrap()
+    let mut snap_model = m.copy()
+    let mut top: usize = 0
+    for round in 0..rounds {
+        // one batch
+        let mut b = kv.batch()
+        let mut expect_conflict = false
+        let mut next = m.copy()
+        let seq = st.sequence().unwrap()
+        let mut changes = 0
+        let n = 1 + r.below(8)
+        let mut used: List[List[u8]] = List.new()
+        for i in 0..n {
+            let k = pick_key(inout r, space)
+            if used.contains(k) { continue }
+            used.push(k)
+            let cur = m.version(k)
+            let c = r.below(100)
+            if c < 50 {
+                let v = pick_value(inout r)
+                b.put(k, v)
+                next.put(k, v, seq + 1)
+                changes += 1
+            } else if c < 72 {
+                b.delete(k)
+                if next.delete(k) { changes += 1 }
+            } else if c < 82 {
+                let v = pick_value(inout r)
+                b.put_if(k, v, kv.Version(cur))
+                next.put(k, v, seq + 1)
+                changes += 1
+            } else if c < 86 {
+                b.put_if(k, pick_value(inout r), kv.Version(cur + 1))
+                expect_conflict = true
+            } else if c < 90 {
+                if cur == 0 { b.delete_if(k, kv.Absent) } else {
+                    b.delete_if(k, kv.Exists)
+                    let _ = next.delete(k)
+                    changes += 1
+                }
+            } else if c < 93 {
+                b.check(k, if cur == 0 { kv.Exists } else { kv.Absent })
+                expect_conflict = true
+            } else {
+                b.check(k, kv.Version(cur))
+            }
+        }
+        match st.write(b) {
+            Ok(ver) => {
+                if expect_conflict { t.bad += 1 }
+                let want = if changes > 0 { seq + 1 } else { seq }
+                if ver != want { t.bad += 1 }
+                m = next
+                t.writes += 1
+            }
+            Err(kv.Conflict(_, _)) => {
+                if !expect_conflict { t.bad += 1 }
+                t.conflicts += 1
+            }
+            Err(e) => {
+                print(e)
+                t.bad += 1
+            }
+        }
+        if m.items.len() > top { top = m.items.len() }
+        // lookups and scans
+        for i in 0..4 {
+            let k = pick_key(inout r, space)
+            if st.get(k).unwrap() != m.get(k) { t.bad += 1 }
+            if st.version(k).unwrap() != m.version(k) { t.bad += 1 }
+            t.gets += 1
+        }
+        let q = pick_query(inout r, space)
+        if st.scan(q).unwrap() != m.scan(q) { t.bad += 1 }
+        t.scans += 1
+        // a cursor gives what a scan gives
+        if round % 16 == 5 {
+            let cq = pick_query(inout r, space)
+            let mut cur = st.cursor(cq).unwrap()
+            let mut got: List[kv.Entry] = List.new()
+            while let Some(e) = cur.next().unwrap() { got.push(e) }
+            if got != m.scan(cq) { t.bad += 1 }
+            t.scans += 1
+        }
+        if round % 50 == 49 {
+            if !util.same(st, m) { t.bad += 1 }
+            match st.check() {
+                Ok(_) => {}
+                Err(e) => {
+                    print(e)
+                    t.bad += 1
+                }
+            }
+            t.checks += 1
+            // the snapshot still shows its own moment
+            if snap.scan(kv.all()).unwrap() != snap_model.items { t.bad += 1 }
+            if snap.len() != (snap_model.items.len() as u64) { t.bad += 1 }
+        }
+        if round % 200 == 120 {
+            snap = st.snapshot().unwrap()
+            snap_model = m.copy()
+        }
+        if round % 300 == 199 {
+            st.compact().unwrap()
+            t.compactions += 1
+            if !util.same(st, m) { t.bad += 1 }
+        }
+        if round % 400 == 399 {
+            st.close().unwrap()
+            st = kv.open(dir, opts).unwrap()
+            t.reopens += 1
+            if !util.same(st, m) { t.bad += 1 }
+        }
+    }
+    if !util.same(st, m) { t.bad += 1 }
+    let rep = st.check().unwrap()
+    let stats = st.stats().unwrap()
+    print("{name}: {t.writes} writes, {t.conflicts} conflicts, {t.gets} gets, {t.scans} scans, {t.checks} full comparisons, {t.compactions} compactions, {t.reopens} reopens")
+    print("  at the end {stats.entries} entries (most: {top}), sequence {stats.sequence}, tree height {rep.height}, {rep.nodes} nodes, {rep.values} value records")
+    print("  mismatches: {t.bad}")
+    st.close().unwrap()
+    let _ = fs.remove_all(dir)
+}
+
+fn main() uses io, fs, clock {
+    run("model-small-nodes", 1, 3000, 600, 256, 16384)
+    run("model-small-nodes-no-cache", 2, 1500, 300, 256, 0)
+    run("model-default", 3, 3000, 4000, 4096, 8388608)
+    run("model-few-keys", 4, 2000, 12, 512, 4096)
+}

@@ -1,0 +1,51 @@
+//! kv.keys: two byte strings as one key that sorts the way the pair does. For data shaped
+//! like a table with a partition key and a sort key: all items of one partition are next
+//! to each other, in the order of their sort keys, so a partition is a prefix scan and a
+//! range of sort keys is a range scan.
+//!
+//! The encoding: the partition key with every zero byte written as `00 FF`, then `00 01`,
+//! then the sort key as it is. No encoded partition key is a prefix of another, and
+//! encoded keys compare (bytewise) first by partition key, then by sort key. Any bytes are
+//! allowed in both parts. An encoded key is 2 bytes longer than its parts, plus 1 for each
+//! zero byte of the partition key; `kv.MAX_KEY` bounds the encoded length.
+//!
+//! Pure Eider, no capabilities.
+
+/// The prefix of every key of partition `pk`: `kv.prefix(keys.partition(pk))` selects the
+/// partition.
+pub fn partition(pk: List[u8]) -> List[u8] {
+    let mut out: List[u8] = List.new()
+    for b in pk {
+        out.push(b)
+        if b == 0 { out.push(255) }
+    }
+    out.push(0)
+    out.push(1)
+    out
+}
+
+/// The key of the item with partition key `pk` and sort key `sk`.
+pub fn pair(pk: List[u8], sk: List[u8]) -> List[u8] {
+    let mut out = partition(pk)
+    out.extend(sk)
+    out
+}
+
+/// The partition key and the sort key of a key made by `pair`; `None` for other bytes.
+pub fn split(key: List[u8]) -> Option[(List[u8], List[u8])] {
+    let mut pk: List[u8] = List.new()
+    let mut i: usize = 0
+    while i < key.len() {
+        if key[i] != 0 {
+            pk.push(key[i])
+            i += 1
+        } else {
+            if i + 1 >= key.len() { return None }
+            if key[i + 1] == 1 { return Some((pk, key.slice(i + 2, key.len()))) }
+            if key[i + 1] != 255 { return None }
+            pk.push(0)
+            i += 2
+        }
+    }
+    None
+}
