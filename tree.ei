@@ -217,10 +217,7 @@ pub(pkg) fn walk(s: Source, p: f.Ptr, sp: Span, inout out: List[Hit]) -> Result[
     // last whose first key is below `hi`
     let a = f.child_for(rec, sp.lo)
     let mut b = n - 1
-    if sp.bounded {
-        let l = f.lower_bound(rec, sp.hi)
-        b = if l == 0 { 0 } else { l - 1 }
-    }
+    if sp.bounded { b = f.last_child_below(rec, sp.hi) }
     if b < a { return Ok(true) }
     if !sp.reverse {
         let mut i = a
@@ -280,9 +277,14 @@ fn position(keys: List[List[u8]], k: List[u8]) -> (usize, bool) {
 
 /// The child of a decoded branch that holds `k`.
 fn child_index(keys: List[List[u8]], k: List[u8]) -> usize {
-    let (i, same) = position(keys, k)
-    if same { return i }
-    if i == 0 { 0 } else { i - 1 }
+    // the first key is not part of the order (kv.format, `child_for`)
+    let mut lo: usize = 1
+    let mut hi = keys.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if bytes.compare(keys[mid], k) <= 0 { lo = mid + 1 } else { hi = mid }
+    }
+    lo - 1
 }
 
 /// Goes from the root to the leaf that holds `key`, making every node on the way part of
@@ -566,8 +568,9 @@ pub(pkg) fn audit_new() -> Audit { Audit(0, 0, 0, 0, 0) }
 
 /// Reads every record of the subtree at `p` from the file (not the cache), checks each
 /// sum, and checks the tree's rules: keys ascending in every node and inside the bounds
-/// their parents give (`lo` included, `hi` excluded), no empty node, every leaf at the
-/// same depth, every long value a value record.
+/// their parents give (`lo` included, `hi` excluded; a branch's first key is exempt, as
+/// nothing reads it), no empty node, every leaf at the same depth, every long value a
+/// value record.
 pub(pkg) fn audit(s: Source, p: f.Ptr, depth: usize, lo: Option[List[u8]], hi: Option[List[u8]], inout a: Audit) -> Result[bool, Fault] uses io {
     let rec = read_record(s, p)?
     if rec[0] != f.LEAF && rec[0] != f.BRANCH { return Err(damaged("a record that should be a node is not one", p.off)) }
@@ -577,9 +580,11 @@ pub(pkg) fn audit(s: Source, p: f.Ptr, depth: usize, lo: Option[List[u8]], hi: O
     a.bytes += p.len as u64
     if n == 0 { return Err(damaged("a node is empty", p.off)) }
     for i in 0..n {
-        if i > 0 && bytes.compare(node.keys[i - 1], node.keys[i]) >= 0 { return Err(damaged("a node's keys are not ascending", p.off)) }
-        // a branch's first key is not looked at by lookups and need not be in the bounds
-        if node.leaf || i > 0 {
+        // a branch's first key is not looked at by lookups: it need not be in order or in
+        // the bounds
+        let first: usize = if node.leaf { 0 } else { 1 }
+        if i > first && bytes.compare(node.keys[i - 1], node.keys[i]) >= 0 { return Err(damaged("a node's keys are not ascending", p.off)) }
+        if i >= first {
             match lo {
                 Some(l) => {
                     if bytes.compare(node.keys[i], l) < 0 { return Err(damaged("a key is below its parent's bound", p.off)) }

@@ -20,6 +20,21 @@ fn pick_key(inout r: util.Rng, space: u64) -> List[u8] {
     k
 }
 
+/// The key a batch writes, and whether to prefer deleting it. `shape` 0: any key. 1: the
+/// keys in use move down through the key space as the rounds go by, so new keys arrive
+/// below the ones that are there, and the ones left behind above are mostly deleted.
+/// 2: they move up, as with time-ordered keys.
+fn write_key(inout r: util.Rng, space: u64, shape: u64, round: u64, rounds: u64) -> (List[u8], bool) {
+    if shape == 0 { return (pick_key(inout r, space), false) }
+    let window = space / 8 + 1
+    let done = round * (space - 2 * window) / rounds
+    let base = if shape == 1 { space - 2 * window - done } else { window + done }
+    if r.below(4) > 0 { return (util.key(base + r.below(window), 5), false) }
+    // behind the window
+    let n = if shape == 1 { base + window + r.below(window) } else { base - 1 - r.below(window) }
+    (util.key(n, 5), true)
+}
+
 fn pick_value(inout r: util.Rng) -> List[u8] {
     let c = r.below(100)
     if c < 5 { return List.new() }
@@ -44,7 +59,7 @@ fn pick_query(inout r: util.Rng, space: u64) -> kv.Query {
     q
 }
 
-fn run(name: str, seed: u64, rounds: u64, space: u64, node_bytes: usize, cache_bytes: usize) uses io, fs, clock {
+fn run(name: str, seed: u64, rounds: u64, space: u64, node_bytes: usize, cache_bytes: usize, shape: u64) uses io, fs, clock {
     let dir = util.fresh(name)
     let mut opts = kv.options()
     opts.node_bytes = node_bytes
@@ -68,11 +83,12 @@ fn run(name: str, seed: u64, rounds: u64, space: u64, node_bytes: usize, cache_b
         let n = 1 + r.below(8)
         let mut used: List[List[u8]] = List.new()
         for i in 0..n {
-            let k = pick_key(inout r, space)
+            let (k, behind) = write_key(inout r, space, shape, round as u64, rounds)
             if used.contains(k) { continue }
             used.push(k)
             let cur = m.version(k)
-            let c = r.below(100)
+            let mut c = r.below(100)
+            if behind && r.below(3) > 0 { c = 60 }
             if c < 50 {
                 let v = pick_value(inout r)
                 b.put(k, v)
@@ -180,8 +196,11 @@ fn run(name: str, seed: u64, rounds: u64, space: u64, node_bytes: usize, cache_b
 }
 
 fn main() uses io, fs, clock {
-    run("model-small-nodes", 1, 3000, 600, 256, 16384)
-    run("model-small-nodes-no-cache", 2, 1500, 300, 256, 0)
-    run("model-default", 3, 3000, 4000, 4096, 8388608)
-    run("model-few-keys", 4, 2000, 12, 512, 4096)
+    run("model-small-nodes", 1, 3000, 600, 256, 16384, 0)
+    run("model-small-nodes-no-cache", 2, 1500, 300, 256, 0, 0)
+    run("model-default", 3, 3000, 4000, 4096, 8388608, 0)
+    run("model-few-keys", 4, 2000, 12, 512, 4096, 0)
+    run("model-keys-moving-down", 5, 3000, 3000, 256, 16384, 1)
+    run("model-keys-moving-up", 6, 3000, 3000, 256, 16384, 2)
+    run("model-keys-moving-down-default", 7, 2500, 20000, 4096, 1048576, 1)
 }

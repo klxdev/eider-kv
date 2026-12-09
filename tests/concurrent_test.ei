@@ -1,0 +1,177 @@
+//! Readers and writers at the same time, on tasks and on threads of their own.
+//!
+//! Two writers each write 300 batches: a batch sets the five keys of one group to one
+//! value. Four tasks add one to a shared counter 150 times each, with `put_if` on the
+//! version they read and a retry on `Conflict`. Meanwhile four readers (two tasks, two
+//! threads) take snapshots and check that a group never shows two values or part of a
+//! batch, that a snapshot does not change, and that the sequence never goes back. The
+//! file is small enough to be compacted many times while this runs.
+
+import std.atomic
+import std.bytes
+import std.fs
+import std.task
+import std.time
+import kv
+import kv.tests.util as util
+
+const GROUPS: u64 = 20
+
+fn group_key(g: u64, j: u64) -> List[u8] {
+    let mut k = "g".bytes()
+    k.extend(util.key(g, 2))
+    k.push(45)
+    k.extend(bytes.from_u64(j))
+    k
+}
+
+fn group_prefix(g: u64) -> List[u8] {
+    let mut k = "g".bytes()
+    k.extend(util.key(g, 2))
+    k.push(45)
+    k
+}
+
+fn writer(st: kv.Store, id: u64) -> u64 uses io, fs, clock {
+    let mut failures: u64 = 0
+    for i in 0..300 {
+        let g = ((i as u64) + id * 7) % GROUPS
+        let mut v = bytes.from_u64(id)
+        v.push(58)
+        v.extend(bytes.from_u64(i as u64))
+        // some values are long enough to be stored outside the leaf
+        if i % 5 == 0 { for n in 0..100 { v.push(46) } }
+        let mut b = kv.batch()
+        for j in 0..5 { b.put(group_key(g, j as u64), v) }
+        if st.write(b).is_err() { failures += 1 }
+    }
+    failures
+}
+
+fn incrementer(st: kv.Store) -> u64 uses io, fs, clock {
+    let key = "counter".bytes()
+    let mut retries: u64 = 0
+    let mut done = 0
+    while done < 150 {
+        let (n, ver) = match st.get(key).unwrap() {
+            Some(it) => (bytes.parse_u64(it.value).unwrap(), it.version)
+            None => (0, 0)
+        }
+        match st.put_if(key, bytes.from_u64(n + 1), kv.Version(ver)) {
+            Ok(_) => { done += 1 }
+            Err(kv.Conflict(_, _)) => { retries += 1 }
+            Err(e) => {
+                print(e)
+                return 1000000
+            }
+        }
+    }
+    retries
+}
+
+/// Reads until `stop` is set; the number of rules it saw broken.
+fn reader(st: kv.Store, stop: atomic.Atomic, seed: u64, reads: atomic.Atomic) -> u64 uses io {
+    let mut r = util.rng(seed)
+    let mut broken: u64 = 0
+    let mut last_seq: u64 = 0
+    while stop.load(atomic.SeqCst) == 0 {
+        let snap = st.snapshot().unwrap()
+        if snap.sequence() < last_seq { broken += 1 }
+        last_seq = snap.sequence()
+        // a group is all there or not at all, with one value and one version
+        let g = r.below(GROUPS)
+        let es = snap.scan(kv.prefix(group_prefix(g))).unwrap()
+        if es.len() != 0 && es.len() != 5 { broken += 1 }
+        for e in es {
+            if e.value != es[0].value || e.version != es[0].version { broken += 1 }
+        }
+        // the same through the store, in one call, from the high end
+        let now = st.scan(kv.prefix(group_prefix(r.below(GROUPS))).reversed()).unwrap()
+        if now.len() != 0 && now.len() != 5 { broken += 1 }
+        for e in now {
+            if e.value != now[0].value { broken += 1 }
+        }
+        // a snapshot is one state: its count and its entries agree, now and later
+        let all = snap.scan(kv.all()).unwrap()
+        if (all.len() as u64) != snap.len() { broken += 1 }
+        if snap.scan(kv.all()).unwrap() != all { broken += 1 }
+        for e in all {
+            if e.version > snap.sequence() { broken += 1 }
+        }
+        let c = reads.add(1, atomic.SeqCst)
+    }
+    broken
+}
+
+fn main() uses io, fs, clock, threads {
+    let dir = util.fresh("concurrent")
+    let mut o = kv.options()
+    o.sync = kv.Never
+    o.node_bytes = 512
+    o.cache_bytes = 32768
+    o.compact_min_bytes = 60000
+    let st = kv.open(dir, o).unwrap()
+    let stop = atomic.new(0)
+    let reads = atomic.new(0)
+
+    let mut readers: List[Task[u64]] = List.new()
+    for i in 0..4 {
+        let s = st
+        let flag = stop
+        let n = reads
+        let seed = (i as u64) + 1
+        if i < 2 {
+            readers.push(spawn(|| -> u64 { reader(s, flag, seed, n) }))
+        } else {
+            readers.push(task.spawn_thread(|| -> u64 { reader(s, flag, seed, n) }))
+        }
+    }
+    let mut writers: List[Task[u64]] = List.new()
+    for id in 0..2 {
+        let s = st
+        let w = id as u64
+        writers.push(spawn(|| -> u64 { writer(s, w) }))
+    }
+    let mut counters: List[Task[u64]] = List.new()
+    for i in 0..4 {
+        let s = st
+        counters.push(spawn(|| -> u64 { incrementer(s) }))
+    }
+    let mut write_failures: u64 = 0
+    for t in writers { write_failures += t.join() }
+    let mut retries: u64 = 0
+    for t in counters { retries += t.join() }
+    // let the readers see the final state at least once more
+    let seen = reads.load(atomic.SeqCst)
+    while reads.load(atomic.SeqCst) < seen + 8 { time.sleep_ms(1) }
+    stop.store(1, atomic.SeqCst)
+    let mut broken: u64 = 0
+    for t in readers { broken += t.join() }
+
+    print("failed writes: {write_failures}")
+    print("rules broken in the readers' views: {broken}")
+    print("the readers read: {reads.load(atomic.SeqCst) > 0}")
+    let counter = st.get("counter".bytes()).unwrap().unwrap()
+    print("the counter after 4 x 150 increments: {util.text(counter.value)}")
+    print("every increment retried on a conflict and none was lost: {retries < 1000000}")
+    let mut whole = true
+    for g in 0..GROUPS {
+        let es = st.scan(kv.prefix(group_prefix(g))).unwrap()
+        if es.len() != 5 { whole = false }
+        for e in es {
+            if e.value != es[0].value { whole = false }
+        }
+    }
+    print("all 20 groups are whole: {whole}")
+    let stats = st.stats().unwrap()
+    print("entries: {stats.entries}, sequence: {stats.sequence}")
+    print("compacted while it ran: {stats.compactions > 0}, failed compactions: {stats.compact_errors}")
+    print("check: {st.check().is_ok()}")
+    st.close().unwrap()
+    // and it is all there after a reopen
+    let again = kv.open(dir, o).unwrap()
+    let kept = again.get("counter".bytes()).unwrap().unwrap()
+    print("after a reopen: {again.len().unwrap()} entries, counter {util.text(kept.value)}, check {again.check().is_ok()}")
+    again.close().unwrap()
+    let gone = fs.remove_all(dir)
+}

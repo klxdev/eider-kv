@@ -39,7 +39,8 @@ pub(pkg) type Val = | Inline(bytes: List[u8]) | Stored(at: Ptr) | Fresh(data: Li
 
 /// A node decoded for changing. A leaf has `keys`, `vers` and `vals` of one length; a
 /// branch has `keys` and `kids` of one length, and child `i` holds the keys from `keys[i]`
-/// up to `keys[i + 1]` (child 0 also takes every smaller key: its `keys[0]` is not looked at).
+/// up to `keys[i + 1]`. Child 0 takes every key below `keys[1]`: `keys[0]` is stored but
+/// never looked at, and nothing keeps it below the other keys.
 pub(pkg) type Node = { leaf: bool, keys: List[List[u8]], vers: List[u64], vals: List[Val], kids: List[Ptr] }
 
 pub(pkg) fn empty_leaf() -> Node { Node(true, List.new(), List.new(), List.new(), List.new()) }
@@ -261,10 +262,28 @@ pub(pkg) fn upper_bound(rec: List[u8], k: List[u8]) -> usize {
     lo
 }
 
-/// The child of a branch that holds `k`: the last entry whose key is not greater, else child 0.
+/// The child of a branch that holds `k`: the last entry, from the second on, whose key is
+/// not greater than `k`, else child 0. A branch's first key is never looked at (and is not
+/// in order with the others): its first child takes every key below the second key.
 pub(pkg) fn child_for(rec: List[u8], k: List[u8]) -> usize {
-    let u = upper_bound(rec, k)
-    if u == 0 { 0 } else { u - 1 }
+    let mut lo: usize = 1
+    let mut hi = count(rec)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if compare_at(rec, entry(rec, mid), k) <= 0 { lo = mid + 1 } else { hi = mid }
+    }
+    lo - 1
+}
+
+/// The last child of a branch that can hold a key below `k`.
+pub(pkg) fn last_child_below(rec: List[u8], k: List[u8]) -> usize {
+    let mut lo: usize = 1
+    let mut hi = count(rec)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if compare_at(rec, entry(rec, mid), k) < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    lo - 1
 }
 
 pub(pkg) fn leaf_version(rec: List[u8], e: usize) -> u64 { get64(rec, e + 2 + get16(rec, e)) }

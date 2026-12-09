@@ -1,0 +1,370 @@
+//! Crash injection. A workload of write batches runs against a store and a model, and the
+//! file's length and the model are recorded after every batch. Then the file is damaged
+//! the way a crash can damage it, opened again, and compared with the model:
+//!
+//! - cut at every byte offset (a dense sample for the long workload): the store must hold
+//!   exactly the batches whose blocks are whole, the last one never in part;
+//! - one byte changed, or a 512-byte stretch zeroed, in a file written without fsync: the
+//!   store must hold exactly the batches before the damaged block;
+//! - one byte changed in a file that was synced at every write: damage in the last block
+//!   takes that batch away; damage further up is old data rotting, which `check` reports
+//!   and reads either report or do not touch. A read never returns something else;
+//! - bytes added after the end (noise, a copy of the last block, a copy of an old commit
+//!   record): nothing changes;
+//! - a compaction's unfinished file next to the store's: it is removed.
+//!
+//! A store that came back must also take a new write and keep it across a reopen.
+
+import std.bytes
+import std.fs
+import kv
+import kv.tests.util as util
+
+/// The file's length and the store's content after each batch (index 0: before the first).
+type History = { ends: List[u64], states: List[util.Model], seqs: List[u64] }
+
+fn opts(sync: kv.Sync, node_bytes: usize) -> kv.Options {
+    let mut o = kv.options()
+    o.sync = sync
+    o.node_bytes = node_bytes
+    o.auto_compact = false
+    o.cache_bytes = 65536
+    o
+}
+
+fn one_batch(st: kv.Store, inout m: util.Model, inout r: util.Rng, space: u64, big: u64) -> bool uses io, fs, clock {
+    let mut b = kv.batch()
+    let seq = st.sequence().unwrap()
+    let mut next = m.copy()
+    let mut used: List[List[u8]] = List.new()
+    let n = 1 + r.below(5)
+    let mut changes = 0
+    for i in 0..n {
+        let k = util.key(r.below(space), 4)
+        if used.contains(k) { continue }
+        used.push(k)
+        if r.below(4) == 0 {
+            b.delete(k)
+            if next.delete(k) { changes += 1 }
+        } else {
+            let len = if r.below(100) < big { 300 + r.below(3000) } else { r.below(30) }
+            let v = r.bytes(len as usize)
+            b.put(k, v)
+            next.put(k, v, seq + 1)
+            changes += 1
+        }
+    }
+    st.write(b).unwrap()
+    m = next
+    changes > 0
+}
+
+/// Runs `batches` batches in the store at `dir` (which is new) and returns the history.
+fn workload(dir: List[u8], o: kv.Options, seed: u64, batches: u64, space: u64, big: u64) -> History uses io, fs, clock {
+    let st = kv.open(dir, o).unwrap()
+    let mut h = History(List.new(), List.new(), List.new())
+    let mut m = util.model()
+    let mut r = util.rng(seed)
+    h.ends.push(st.stats().unwrap().file_bytes)
+    h.states.push(m.copy())
+    h.seqs.push(0)
+    for i in 0..batches {
+        if one_batch(st, inout m, inout r, space, big) {
+            h.ends.push(st.stats().unwrap().file_bytes)
+            h.states.push(m.copy())
+            h.seqs.push(st.sequence().unwrap())
+        }
+    }
+    st.close().unwrap()
+    h
+}
+
+/// The index of the last state whose block ends at or before `t`.
+fn whole_at(h: History, t: u64) -> usize {
+    let mut k: usize = 0
+    for i in 0..h.ends.len() {
+        if h.ends[i] <= t { k = i }
+    }
+    k
+}
+
+/// Puts `image` in place of the store's file in `dir`.
+fn plant(dir: List[u8], image: List[u8]) uses fs {
+    fs.write(fs.join(dir, "data".bytes()), image).unwrap()
+}
+
+type Count = { opened: u64, exact: u64, refused: u64, reported: u64, wrote: u64, bad: u64 }
+
+fn count() -> Count { Count(0, 0, 0, 0, 0, 0) }
+
+/// Opens the store in `dir` and requires exactly state `k` of the history, a sound file of
+/// the right length and, when `write` is set, that a new write works and survives a reopen.
+fn expect_state(dir: List[u8], o: kv.Options, h: History, k: usize, write: bool, what: str, at: u64, inout c: Count) uses io, fs, clock {
+    let st = match kv.open(dir, o) {
+        Ok(s) => s
+        Err(e) => {
+            print("{what} at {at}: open failed: {e}")
+            c.bad += 1
+            return
+        }
+    }
+    c.opened += 1
+    let mut ok = util.same(st, h.states[k]) && st.sequence().unwrap() == h.seqs[k]
+    ok = ok && st.stats().unwrap().file_bytes == h.ends[k]
+    // recovery cut the file itself back to the end of that state
+    ok = ok && (fs.stat(fs.join(dir, "data".bytes())).unwrap().size as u64) == h.ends[k]
+    ok = ok && st.check().is_ok()
+    if ok && write {
+        let v = st.put("zz-after".bytes(), "written after recovery".bytes())
+        ok = v.is_ok() && v.unwrap() == h.seqs[k] + 1
+        st.close().unwrap()
+        let again = kv.open(dir, o).unwrap()
+        let mut want = h.states[k].copy()
+        want.put("zz-after".bytes(), "written after recovery".bytes(), h.seqs[k] + 1)
+        ok = ok && util.same(again, want) && again.check().is_ok()
+        again.close().unwrap()
+        c.wrote += 1
+    } else {
+        st.close().unwrap()
+    }
+    if ok { c.exact += 1 } else {
+        print("{what} at {at}: the store is not state {k}")
+        c.bad += 1
+    }
+}
+
+fn truncations(name: str, dir: List[u8], o: kv.Options, h: History, image: List[u8], step: u64) uses io, fs, clock {
+    let mut c = count()
+    let mut tried: u64 = 0
+    let len = image.len() as u64
+    let mut t: u64 = 0
+    while t <= len {
+        // every `step`th offset, and the offsets around the end of each block
+        let mut take = t % step == 0
+        for e in h.ends {
+            if t + 1 == e || t == e || t == e + 1 { take = true }
+        }
+        if take {
+            plant(dir, image.slice(0, t as usize))
+            expect_state(dir, o, h, whole_at(h, t), tried % 8 == 0, "cut", t, inout c)
+            tried += 1
+        }
+        t += 1
+    }
+    print("{name}: cut at {tried} offsets of {len} bytes ({h.ends.len() - 1} batches): {c.exact} hold exactly the whole batches, {c.wrote} of them written to and reopened, {c.bad} wrong")
+}
+
+/// One byte changed in a file whose blocks were never synced: the batches before the
+/// damaged block remain. Damage to the header is refused.
+fn flips_unsynced(name: str, dir: List[u8], o: kv.Options, h: History, image: List[u8], step: u64) uses io, fs, clock {
+    let mut c = count()
+    let mut tried: u64 = 0
+    let mut x: u64 = 0
+    while x < (image.len() as u64) {
+        let mut damaged = image.copy()
+        damaged[x as usize] = damaged[x as usize] ^ (1 << ((x % 8) as u8))
+        plant(dir, damaged)
+        if x < 64 {
+            match kv.open(dir, o) {
+                Err(kv.Corrupt(_)) => { c.refused += 1 }
+                Err(e) => {
+                    print("flip at {x}: {e}")
+                    c.bad += 1
+                }
+                Ok(st) => {
+                    print("flip at {x}: a damaged header was accepted")
+                    c.bad += 1
+                    st.close().unwrap()
+                }
+            }
+        } else {
+            expect_state(dir, o, h, whole_at(h, x), tried % 8 == 0, "flip", x, inout c)
+        }
+        tried += 1
+        x += step
+    }
+    print("{name}: one byte changed at {tried} offsets: {c.refused} in the header refused, {c.exact} hold exactly the batches before the damage, {c.bad} wrong")
+}
+
+/// A 512-byte stretch zeroed (a sector that never reached the disk) in an unsynced file.
+fn lost_sectors(name: str, dir: List[u8], o: kv.Options, h: History, image: List[u8]) uses io, fs, clock {
+    let mut c = count()
+    let mut tried: u64 = 0
+    let mut at: u64 = 512
+    while at < (image.len() as u64) {
+        let mut damaged = image.copy()
+        let mut changed = false
+        let sector: usize = 512
+        for i in 0..sector {
+            let p = (at as usize) + i
+            if p < damaged.len() {
+                if damaged[p] != 0 { changed = true }
+                damaged[p] = 0
+            }
+        }
+        if changed {
+            plant(dir, damaged)
+            expect_state(dir, o, h, whole_at(h, at), tried % 4 == 0, "lost sector", at, inout c)
+            tried += 1
+        }
+        at += 512
+    }
+    print("{name}: a 512-byte sector zeroed at {tried} places: {c.exact} hold exactly the batches before it, {c.bad} wrong")
+}
+
+/// One byte changed in a file that was synced after every batch.
+fn flips_synced(name: str, dir: List[u8], o: kv.Options, h: History, image: List[u8], step: u64) uses io, fs, clock {
+    let mut c = count()
+    let last = h.states.len() - 1
+    let mut tried: u64 = 0
+    let mut lost_last: u64 = 0
+    let mut untouched: u64 = 0
+    let mut x: u64 = 64
+    while x < (image.len() as u64) {
+        let mut damaged = image.copy()
+        damaged[x as usize] = damaged[x as usize] ^ (1 << ((x % 8) as u8))
+        plant(dir, damaged)
+        tried += 1
+        x += step
+        if x - step >= h.ends[last - 1] {
+            // in the last block: that batch is gone, as after a torn write
+            expect_state(dir, o, h, last - 1, false, "flip", x - step, inout c)
+            lost_last += 1
+            continue
+        }
+        let st = match kv.open(dir, o) {
+            Ok(s) => s
+            Err(e) => {
+                print("flip at {x - step}: open failed: {e}")
+                c.bad += 1
+                continue
+            }
+        }
+        // the state is the last one; the damage is either outside the current tree, or
+        // `check` finds it, and a scan returns the right entries or an error
+        let sound = st.check().is_ok()
+        let want = h.states[last]
+        match st.scan(kv.all()) {
+            Ok(got) => {
+                if got != want.items { c.bad += 1 }
+                if sound { untouched += 1 } else { c.reported += 1 }
+            }
+            Err(kv.Corrupt(_)) => {
+                if sound { c.bad += 1 } else { c.reported += 1 }
+            }
+            Err(e) => {
+                print("flip at {x - step}: {e}")
+                c.bad += 1
+            }
+        }
+        if st.sequence().unwrap() != h.seqs[last] { c.bad += 1 }
+        st.close().unwrap()
+    }
+    print("{name}: one byte changed at {tried} offsets: {lost_last} in the last block (the batch before it is the state), {c.reported} in the current tree (check reports it), {untouched} in records no longer used, {c.bad} wrong")
+}
+
+fn appended(name: str, dir: List[u8], o: kv.Options, h: History, image: List[u8]) uses io, fs, clock {
+    let mut c = count()
+    let last = h.states.len() - 1
+    let mut r = util.rng(99)
+    // noise of several lengths
+    for n in [1, 7, 80, 81, 82, 500, 70000] {
+        let mut longer = image.copy()
+        for i in 0..n { longer.push(r.below(256) as u8) }
+        plant(dir, longer)
+        expect_state(dir, o, h, last, true, "noise", n as u64, inout c)
+    }
+    // the last block written twice
+    let mut twice = image.copy()
+    twice.extend(image.slice(h.ends[last - 1] as usize, image.len()))
+    plant(dir, twice)
+    expect_state(dir, o, h, last, true, "block twice", 0, inout c)
+    // an old commit record (the first batch's) after the end
+    let mut replay = image.copy()
+    replay.extend(image.slice((h.ends[1] - 81) as usize, h.ends[1] as usize))
+    plant(dir, replay)
+    expect_state(dir, o, h, last, true, "old commit", 0, inout c)
+    // half a block, then noise that ends with a commit record's end mark
+    let mut torn = image.slice(0, ((h.ends[last - 1] + h.ends[last]) / 2) as usize)
+    for i in 0..73 { torn.push(r.below(256) as u8) }
+    torn.push(238)
+    torn.extend("KVCMT\r\n".bytes())
+    plant(dir, torn)
+    expect_state(dir, o, h, last - 1, true, "torn with mark", 0, inout c)
+    print("{name}: bytes after the end, 10 cases: {c.exact} unchanged, {c.bad} wrong")
+}
+
+/// A compaction in the middle of a workload, then cuts in what was written after it, and
+/// an unfinished compaction file beside the store's.
+fn compacted(dir: List[u8]) uses io, fs, clock {
+    let o = opts(kv.Never, 256)
+    let st = kv.open(dir, o).unwrap()
+    let mut m = util.model()
+    let mut r = util.rng(7)
+    for i in 0..30 { let changed = one_batch(st, inout m, inout r, 60, 20) }
+    st.compact().unwrap()
+    let mut h = History(List.new(), List.new(), List.new())
+    h.ends.push(st.stats().unwrap().file_bytes)
+    h.states.push(m.copy())
+    h.seqs.push(st.sequence().unwrap())
+    for i in 0..8 {
+        if one_batch(st, inout m, inout r, 60, 20) {
+            h.ends.push(st.stats().unwrap().file_bytes)
+            h.states.push(m.copy())
+            h.seqs.push(st.sequence().unwrap())
+        }
+    }
+    st.close().unwrap()
+    let image = fs.read(fs.join(dir, "data".bytes())).unwrap()
+    let mut c = count()
+    let mut tried: u64 = 0
+    let mut t = h.ends[0]
+    while t <= (image.len() as u64) {
+        plant(dir, image.slice(0, t as usize))
+        expect_state(dir, o, h, whole_at(h, t), tried % 16 == 0, "cut after compaction", t, inout c)
+        tried += 1
+        t += 7
+    }
+    print("compacted: cut at every 7th of the offsets, {tried}, after a compaction ({h.ends.len() - 1} batches follow it): {c.exact} hold exactly the whole batches, {c.bad} wrong")
+    // an unfinished compaction: its file is removed, the store is as it was
+    plant(dir, image)
+    fs.write(fs.join(dir, "data.tmp".bytes()), image.slice(0, image.len() / 3)).unwrap()
+    let mut c2 = count()
+    expect_state(dir, o, h, h.states.len() - 1, true, "leftover", 0, inout c2)
+    let removed = !fs.exists(fs.join(dir, "data.tmp".bytes()))
+    print("compacted: with an unfinished compaction file: {c2.exact} unchanged, file removed: {removed}")
+}
+
+fn main() uses io, fs, clock {
+    // a short workload, every byte
+    let dir = util.fresh("crash-short")
+    let o = opts(kv.Never, 256)
+    let h = workload(dir, o, 11, 10, 20, 10)
+    let image = fs.read(fs.join(dir, "data".bytes())).unwrap()
+    truncations("short", dir, o, h, image, 1)
+    flips_unsynced("short", dir, o, h, image, 3)
+    lost_sectors("short", dir, o, h, image)
+    appended("short", dir, o, h, image)
+
+    // the same workload synced at every batch
+    let dir2 = util.fresh("crash-synced")
+    let o2 = opts(kv.Always, 256)
+    let h2 = workload(dir2, o2, 11, 10, 20, 10)
+    let image2 = fs.read(fs.join(dir2, "data".bytes())).unwrap()
+    truncations("synced", dir2, o2, h2, image2, 7)
+    flips_synced("synced", dir2, o2, h2, image2, 3)
+
+    // a long workload with large values and default nodes, sampled
+    let dir3 = util.fresh("crash-long")
+    let o3 = opts(kv.Every(1000000), 4096)
+    let h3 = workload(dir3, o3, 12, 120, 300, 25)
+    let image3 = fs.read(fs.join(dir3, "data".bytes())).unwrap()
+    truncations("long", dir3, o3, h3, image3, 1499)
+    flips_unsynced("long", dir3, o3, h3, image3, 3001)
+    lost_sectors("long", dir3, o3, h3, image3.slice(0, 100000))
+
+    compacted(util.fresh("crash-compacted"))
+    for d in ["crash-short", "crash-synced", "crash-long", "crash-compacted"] {
+        let gone = fs.remove_all(util.fresh(d))
+    }
+}

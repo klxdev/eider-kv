@@ -1,0 +1,357 @@
+//! Every operation of the API on small stores, with its result printed.
+
+import std.bytes
+import std.fs
+import kv
+import kv.tests.util as util
+
+fn b(s: str) -> List[u8] { s.bytes() }
+
+fn show_item(what: str, r: Result[Option[kv.Item], kv.Error]) uses io {
+    match r {
+        Ok(Some(it)) => print("{what}: {util.text(it.value)} (version {it.version})")
+        Ok(None) => print("{what}: absent")
+        Err(e) => print("{what}: {e}")
+    }
+}
+
+fn show_scan(what: str, r: Result[List[kv.Entry], kv.Error]) uses io {
+    match r {
+        Ok(es) => {
+            let mut line = String.from(what)
+            line.push_str(":")
+            for e in es {
+                line.push_str(" ")
+                line.append(util.text(e.key))
+                line.push_str("=")
+                line.append(util.text(e.value))
+            }
+            print(line)
+        }
+        Err(e) => print("{what}: {e}")
+    }
+}
+
+fn show_ver(what: str, r: Result[u64, kv.Error]) uses io {
+    match r {
+        Ok(v) => print("{what}: version {v}")
+        Err(e) => print("{what}: {e}")
+    }
+}
+
+fn show_bool(what: str, r: Result[bool, kv.Error]) uses io {
+    match r {
+        Ok(v) => print("{what}: {v}")
+        Err(e) => print("{what}: {e}")
+    }
+}
+
+fn basics(dir: List[u8]) uses io, fs, clock {
+    print("-- get, put, delete")
+    let st = kv.open(dir, kv.options()).unwrap()
+    show_item("get a in an empty store", st.get(b("a")))
+    show_ver("put a", st.put(b("a"), b("one")))
+    show_ver("put b", st.put(b("b"), b("two")))
+    show_item("get a", st.get(b("a")))
+    show_ver("put a again", st.put(b("a"), b("uno")))
+    show_item("get a", st.get(b("a")))
+    show_ver("version of a", st.version(b("a")))
+    show_ver("version of a missing key", st.version(b("nope")))
+    show_bool("delete b", st.delete(b("b")))
+    show_bool("delete b again", st.delete(b("b")))
+    show_item("get b", st.get(b("b")))
+    show_ver("the sequence (a delete of a missing key writes nothing)", st.sequence())
+    show_ver("put the empty key", st.put(b(""), b("empty key")))
+    show_item("get the empty key", st.get(b("")))
+    show_ver("put an empty value", st.put(b("e"), b("")))
+    show_item("get e", st.get(b("e")))
+    print("entries: {st.len().unwrap()}")
+
+    print("-- conditions")
+    show_ver("put_if c Absent", st.put_if(b("c"), b("1"), kv.Absent))
+    show_ver("put_if c Absent again", st.put_if(b("c"), b("2"), kv.Absent))
+    show_ver("put_if c Exists", st.put_if(b("c"), b("3"), kv.Exists))
+    show_ver("put_if d Exists", st.put_if(b("d"), b("x"), kv.Exists))
+    let v = st.version(b("c")).unwrap()
+    show_ver("put_if c Version(current)", st.put_if(b("c"), b("4"), kv.Version(v)))
+    show_ver("put_if c Version(the old one)", st.put_if(b("c"), b("5"), kv.Version(v)))
+    show_ver("put_if d Version(0)", st.put_if(b("d"), b("new"), kv.Version(0)))
+    show_ver("put_if d Version(0) again", st.put_if(b("d"), b("newer"), kv.Version(0)))
+    show_ver("put_if d Any", st.put_if(b("d"), b("any"), kv.Any))
+    show_bool("delete_if d Version(1)", st.delete_if(b("d"), kv.Version(1)))
+    show_bool("delete_if d Version(current)", st.delete_if(b("d"), kv.Version(st.version(b("d")).unwrap())))
+    show_bool("delete_if d Absent", st.delete_if(b("d"), kv.Absent))
+    show_bool("delete_if d Exists", st.delete_if(b("d"), kv.Exists))
+    show_item("get c", st.get(b("c")))
+
+    print("-- batches")
+    let before = st.sequence().unwrap()
+    let mut w = kv.batch()
+    w.put(b("p1"), b("x"))
+    w.put(b("p2"), b("y"))
+    w.delete(b("a"))
+    w.check(b("c"), kv.Exists)
+    print("a batch of {w.len()} operations")
+    show_ver("write", st.write(w))
+    let one = st.version(b("p1")).unwrap() == before + 1 && st.version(b("p2")).unwrap() == before + 1 && st.sequence().unwrap() == before + 1
+    print("p1, p2 and the sequence have one version: {one}")
+    show_item("get a", st.get(b("a")))
+    let mut bad = kv.batch()
+    bad.put(b("q1"), b("x"))
+    bad.delete(b("p1"))
+    bad.put_if(b("p2"), b("z"), kv.Absent)
+    bad.put(b("q2"), b("x"))
+    show_ver("a batch whose third condition fails", st.write(bad))
+    show_item("get q1 (not written)", st.get(b("q1")))
+    show_item("get p1 (not deleted)", st.get(b("p1")))
+    show_ver("the sequence did not move", st.sequence())
+    let mut checks = kv.batch()
+    checks.check(b("p1"), kv.Exists)
+    checks.check(b("q1"), kv.Absent)
+    checks.delete(b("q2"))
+    show_ver("a batch that changes nothing", st.write(checks))
+    show_ver("an empty batch", st.write(kv.batch()))
+    let mut twice = kv.batch()
+    twice.put(b("k"), b("1"))
+    twice.delete(b("k"))
+    show_ver("a key twice", st.write(twice))
+
+    print("-- limits")
+    let mut long_key: List[u8] = List.new()
+    for i in 0..4096 { long_key.push(107) }
+    show_ver("a key of 4096 bytes", st.put(long_key, b("v")))
+    show_item("get it", st.get(long_key))
+    show_bool("delete it", st.delete(long_key))
+    long_key.push(107)
+    show_ver("a key of 4097 bytes", st.put(long_key, b("v")))
+    show_item("get a key of 4097 bytes", st.get(long_key))
+    let mut big: List[u8] = List.new()
+    for i in 0..4194304 { big.push((i % 251) as u8) }
+    show_ver("a value of 4 MiB", st.put(b("big"), big))
+    let back = st.get(b("big")).unwrap().unwrap().value == big
+    print("it reads back: {back}")
+    show_bool("delete it", st.delete(b("big")))
+    big.push(1)
+    show_ver("a value of 4 MiB and a byte", st.put(b("big"), big))
+    let mut many = kv.batch()
+    for i in 0..1025 { many.put(util.key(i as u64, 4), b("")) }
+    show_ver("a batch of 1025 operations", st.write(many))
+    let mut heavy = kv.batch()
+    big.pop()
+    for i in 0..5 { heavy.put(util.key(i as u64, 4), big) }
+    show_ver("a batch of 20 MiB", st.write(heavy))
+    let report = st.check().unwrap()
+    print("check: {report.entries} entries in {report.nodes} node(s), height {report.height}")
+    show_bool("close", st.close())
+}
+
+fn scans(dir: List[u8]) uses io, fs, clock {
+    print("-- scans")
+    let mut o = kv.options()
+    o.node_bytes = 256
+    let st = kv.open(dir, o).unwrap()
+    let mut w = kv.batch()
+    for name in ["apple", "apricot", "banana", "blueberry", "cherry", "cranberry", "date", "fig", "grape"] {
+        w.put(b(name), b(name).slice(0, 2))
+    }
+    st.write(w).unwrap()
+    show_scan("all", st.scan(kv.all()))
+    show_scan("all, reversed", st.scan(kv.all().reversed()))
+    show_scan("all, limit 3", st.scan(kv.all().limit(3)))
+    show_scan("all, reversed, limit 3", st.scan(kv.all().reversed().limit(3)))
+    show_scan("all, limit 0", st.scan(kv.all().limit(0)))
+    show_scan("range banana..date", st.scan(kv.range(b("banana"), b("date"))))
+    show_scan("range b..d, reversed", st.scan(kv.range(b("b"), b("d")).reversed()))
+    show_scan("range d..b (empty)", st.scan(kv.range(b("d"), b("b"))))
+    show_scan("range fig..fig (empty)", st.scan(kv.range(b("fig"), b("fig"))))
+    show_scan("from cranberry", st.scan(kv.from(b("cranberry"))))
+    show_scan("from d, reversed, limit 2", st.scan(kv.from(b("d")).reversed().limit(2)))
+    show_scan("prefix ap", st.scan(kv.prefix(b("ap"))))
+    show_scan("prefix b, reversed", st.scan(kv.prefix(b("b")).reversed()))
+    show_scan("prefix x", st.scan(kv.prefix(b("x"))))
+    show_scan("prefix (empty)", st.scan(kv.prefix(b("")).limit(2)))
+    show_scan("all, after cherry, limit 2", st.scan(kv.all().after(b("cherry")).limit(2)))
+    show_scan("all, reversed, before cherry, limit 2", st.scan(kv.all().reversed().before(b("cherry")).limit(2)))
+    show_scan("prefix b, after banana", st.scan(kv.prefix(b("b")).after(b("banana"))))
+    // a prefix that ends in 0xFF bytes
+    let mut ff = b("z")
+    ff.push(255)
+    let mut k1 = ff.copy()
+    k1.push(1)
+    let mut k2 = ff.copy()
+    k2.push(255)
+    k2.push(255)
+    st.put(k1, b("one")).unwrap()
+    st.put(k2, b("two")).unwrap()
+    st.put(b("zz"), b("no")).unwrap()
+    let n1 = st.scan(kv.prefix(ff)).unwrap().len()
+    let n2 = st.scan(kv.prefix(k2.slice(0, 3))).unwrap().len()
+    print("prefix z\\xFF: {n1} entries; prefix z\\xFF\\xFF: {n2}")
+    let mut only: List[u8] = List.new()
+    only.push(255)
+    st.put(only, b("top")).unwrap()
+    let n3 = st.scan(kv.prefix(only)).unwrap().len()
+    print("prefix \\xFF: {n3} entry")
+
+    print("-- cursors")
+    let mut w2 = kv.batch()
+    for i in 0..300 { w2.put(util.key(i as u64, 3), bytes.from_u64(i as u64)) }
+    st.write(w2).unwrap()
+    let mut cur = st.cursor(kv.prefix(b("k"))).unwrap()
+    let mut n = 0
+    let mut ordered = true
+    let mut prev: List[u8] = List.new()
+    while let Some(e) = cur.next().unwrap() {
+        if bytes.compare(prev, e.key) >= 0 { ordered = false }
+        prev = e.key
+        n += 1
+    }
+    print("a cursor over prefix k: {n} entries, ascending: {ordered}")
+    let mut back = st.cursor(kv.range(b("k100"), b("k200")).reversed().limit(70)).unwrap()
+    let mut first = String.from("")
+    let mut last = String.from("")
+    let mut m = 0
+    while let Some(e) = back.next().unwrap() {
+        if m == 0 { first = util.text(e.key) }
+        last = util.text(e.key)
+        m += 1
+    }
+    print("a reversed cursor over k100..k200, limit 70: {m} entries, {first} down to {last}")
+    // writes during a cursor's life are not seen by it
+    let mut frozen = st.cursor(kv.prefix(b("k"))).unwrap()
+    let e1 = frozen.next().unwrap().unwrap()
+    let mut del = kv.batch()
+    for i in 0..300 { del.delete(util.key(i as u64, 3)) }
+    st.write(del).unwrap()
+    let mut rest = 1
+    while let Some(e) = frozen.next().unwrap() { rest += 1 }
+    let left = st.scan(kv.prefix(b("k"))).unwrap().len()
+    print("a cursor opened before 300 deletes still gives {rest} entries; the store has {left}")
+    st.close().unwrap()
+}
+
+fn snapshots(dir: List[u8]) uses io, fs, clock {
+    print("-- snapshots")
+    let st = kv.open(dir, kv.options()).unwrap()
+    st.put(b("a"), b("1")).unwrap()
+    st.put(b("b"), b("2")).unwrap()
+    let snap = st.snapshot().unwrap()
+    st.put(b("a"), b("changed")).unwrap()
+    st.delete(b("b")).unwrap()
+    st.put(b("c"), b("3")).unwrap()
+    show_scan("the store", st.scan(kv.all()))
+    show_scan("the snapshot", snap.scan(kv.all()))
+    show_item("the snapshot's a", snap.get(b("a")))
+    let vc = snap.version(b("c")).unwrap()
+    print("the snapshot: {snap.len()} entries at sequence {snap.sequence()}, version of c {vc}; the store: {st.len().unwrap()} entries at sequence {st.sequence().unwrap()}")
+    show_bool("compact", st.compact())
+    show_scan("the snapshot after a compaction", snap.scan(kv.all()))
+    show_scan("the store after a compaction", st.scan(kv.all()))
+    show_bool("close", st.close())
+    show_scan("the snapshot after close", snap.scan(kv.all()))
+    show_item("the store after close", st.get(b("a")))
+}
+
+fn lifecycle(dir: List[u8]) uses io, fs, clock {
+    print("-- open, close, reopen")
+    let mut no_create = kv.options()
+    no_create.create = false
+    match kv.open(fs.join(dir, b("missing")), no_create) {
+        Ok(_) => print("open without create: opened")
+        Err(kv.Io(_)) => print("open without create, no directory: refused")
+        Err(e) => print(e)
+    }
+    let mut odd = kv.options()
+    odd.node_bytes = 100
+    match kv.open(dir, odd) {
+        Ok(_) => print("node_bytes 100: opened")
+        Err(e) => print("node_bytes 100: {e}")
+    }
+    let st = kv.open(dir, kv.options()).unwrap()
+    match kv.open(dir, kv.options()) {
+        Ok(_) => print("a second open: opened")
+        Err(e) => print("a second open: {e}")
+    }
+    let mut w = kv.batch()
+    for i in 0..500 { w.put(util.key(i as u64, 3), util.key((i * 7) as u64, 9)) }
+    st.write(w).unwrap()
+    let mut r5 = util.rng(5)
+    st.put(b("long"), r5.bytes(5000)).unwrap()
+    let s1 = st.stats().unwrap()
+    show_bool("close", st.close())
+    show_bool("close again", st.close())
+    show_ver("put after close", st.put(b("x"), b("y")))
+    show_scan("scan after close", st.scan(kv.all()))
+    show_bool("sync after close", st.sync())
+    show_bool("compact after close", st.compact())
+    match st.snapshot() {
+        Ok(_) => print("snapshot after close: taken")
+        Err(e) => print("snapshot after close: {e}")
+    }
+    // the options of an existing store's file win: it keeps its 4096-byte nodes
+    let mut other = kv.options()
+    other.node_bytes = 512
+    other.sync = kv.Never
+    let again = kv.open(dir, other).unwrap()
+    let s2 = again.stats().unwrap()
+    print("reopened: {s2.entries} entries at sequence {s2.sequence}, same as before: {s1.entries == s2.entries && s1.sequence == s2.sequence && s1.file_bytes == s2.file_bytes && s1.live_bytes == s2.live_bytes}")
+    show_item("get k499", again.get(b("k499")))
+    let mut r5b = util.rng(5)
+    let same_long = again.get(b("long")).unwrap().unwrap().value == r5b.bytes(5000)
+    print("the long value reads back: {same_long}")
+    let rep = again.check().unwrap()
+    print("check: {rep.entries} entries, {rep.nodes} nodes, {rep.values} value record, height {rep.height}")
+    show_ver("put with Never", again.put(b("n"), b("1")))
+    show_bool("sync", again.sync())
+    show_bool("sync with nothing to sync", again.sync())
+    again.close().unwrap()
+
+    print("-- compaction")
+    let mut o = kv.options()
+    o.auto_compact = false
+    let c = kv.open(dir, o).unwrap()
+    for round in 0..20 {
+        let mut w2 = kv.batch()
+        for i in 0..50 { w2.put(util.key((i * 10) as u64, 3), util.key((round * 1000 + i) as u64, 9)) }
+        c.write(w2).unwrap()
+    }
+    let before = c.stats().unwrap()
+    let all_before = c.scan(kv.all()).unwrap()
+    show_bool("compact", c.compact())
+    let after = c.stats().unwrap()
+    print("the file shrank: {after.file_bytes < before.file_bytes / 4}; in use {after.live_bytes + 64 + 81 == after.file_bytes}; compactions {after.compactions}; sequence unchanged {after.sequence == before.sequence}")
+    print("same entries and versions: {c.scan(kv.all()).unwrap() == all_before}; check ok: {c.check().is_ok()}")
+    show_ver("put after a compaction", c.put(b("after"), b("1")))
+    c.close().unwrap()
+    // automatic, with a low threshold
+    let mut auto = kv.options()
+    auto.compact_min_bytes = 20000
+    let a = kv.open(dir, auto).unwrap()
+    for round in 0..200 { a.put(b("counter"), bytes.from_u64(round as u64)).unwrap() }
+    let s3 = a.stats().unwrap()
+    print("200 overwrites with compact_min_bytes 20000: compacted {s3.compactions > 0}, no failures {s3.compact_errors == 0}, the file is under 4 times what is in use {s3.file_bytes < 4 * s3.live_bytes}, check ok {a.check().is_ok()}")
+    show_item("counter", a.get(b("counter")))
+    a.close().unwrap()
+
+    print("-- not a store")
+    let mut r8 = util.rng(8)
+    fs.write(fs.join(dir, b("data")), r8.bytes(500)).unwrap()
+    match kv.open(dir, kv.options()) {
+        Ok(_) => print("a file of other bytes: opened")
+        Err(e) => print("a file of other bytes: {e}")
+    }
+    // a file shorter than a header is a store whose creation was interrupted
+    fs.write(fs.join(dir, b("data")), b("EIDERKV")).unwrap()
+    let fresh = kv.open(dir, kv.options()).unwrap()
+    print("a file of 7 bytes: opened as an empty store, {fresh.len().unwrap()} entries")
+    fresh.close().unwrap()
+}
+
+fn main() uses io, fs, clock {
+    let dir = util.fresh("ops")
+    basics(dir)
+    scans(util.fresh("ops"))
+    snapshots(util.fresh("ops"))
+    lifecycle(util.fresh("ops"))
+    let gone = fs.remove_all(dir)
+}
