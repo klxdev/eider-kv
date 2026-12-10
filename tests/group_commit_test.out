@@ -1,0 +1,16 @@
+16 threads, 20 puts each: 320 acknowledged, each with a version of its own and read back at once: true
+  blocks written: 320; fsyncs fewer than half of that: true
+  a reader saw only states that were on disk, in order: true
+  sequence 320, 320 entries, check: true
+  then one thread, 20 puts: 20 fsyncs
+  a delete of a missing key and a refused put_if: 0 fsyncs
+  after a power loss: sequence 340, 340 entries, check: true
+6 threads, 50 compare-and-set increments each, beside 2 threads putting: the counter is 300; all as it should be: true
+  sequence 420 (300 increments and 120 puts), compacted meanwhile: true, failed compactions: 0, check: true
+  after a power loss: the counter is 300, sequence 420, check: true
+6 threads putting while another calls sync() and compact() 4 times and then close(): sync and compact Ok: true, 4 compactions, close: true
+  the writers were cut off by the close: true; after it a put is refused: true
+  after a power loss: every acknowledged write is there: true; nothing else: true; check: true
+6 threads writing batches, a fault, a power loss, a reopen, 60 times: the process stopped in 20, an fsync failed in 20, another operation in 20; 30 power losses kept what was synced, 30 random parts of the rest too
+  runs with acknowledged writes: true; runs that lost unacknowledged ones: true
+  runs with an acknowledged write missing, a batch in part or an unsound store: 0

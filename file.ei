@@ -29,6 +29,7 @@
 import std.fd
 import std.fs
 import std.random
+import std.time
 
 // the kinds of operations (`inject`'s `kind`; ANY: every kind)
 pub(pkg) const ANY: i32 = 0
@@ -70,7 +71,7 @@ type Node = { path: List[u8], linked: bool, disk_path: List[u8], on_disk: bool, 
 /// named `path`, 2 `node` removed, 3 `node` renamed to `path`, replacing `other` (-1: none).
 type DirOp = { id: u64, what: i32, node: usize, path: List[u8], other: i64 }
 
-type Sim = { nodes: List[Node], fds: Map[i32, usize], dir: List[DirOp], faults: List[Fault], ops: u64, next_id: u64, halted: bool, halt_at: u64, fired: List[i32], counts: List[u64] }
+type Sim = { nodes: List[Node], fds: Map[i32, usize], dir: List[DirOp], faults: List[Fault], ops: u64, next_id: u64, halted: bool, halt_at: u64, fired: List[i32], counts: List[u64], sync_ms: i64 }
 
 /// How the store reaches its files: `sim` is `None` for the operating system alone.
 pub(pkg) type Io = { sim: Option[Mutex[Sim]] }
@@ -80,7 +81,7 @@ pub(pkg) fn real() -> Io { Io(None) }
 pub(pkg) fn faulty() -> Io {
     let mut counts: List[u64] = List.new()
     for k in 0..KINDS { counts.push(0) }
-    Io(Some(Mutex.new(Sim(List.new(), Map.new(), List.new(), List.new(), 0, 1, false, 0, List.new(), counts))))
+    Io(Some(Mutex.new(Sim(List.new(), Map.new(), List.new(), List.new(), 0, 1, false, 0, List.new(), counts, 0))))
 }
 
 // ---- what the tests set and read
@@ -138,6 +139,32 @@ pub(pkg) fn fired(io: Io) -> List[i32] {
             out
         })
         None => List.new()
+    }
+}
+
+/// Every fsync of a file takes `ms` milliseconds longer from now on (so that a test's
+/// writers pile up behind one).
+pub(pkg) fn slow_sync(io: Io, ms: i64) {
+    match io.sim {
+        Some(m) => { m.modify(|inout s: Sim| -> bool {
+            s.sync_ms = ms
+            true
+        }) }
+        None => {}
+    }
+}
+
+/// The length of the file at `path` as a power loss would leave it now (what was synced
+/// of it; 0 for a file the Sim does not know or whose name is not on disk).
+pub(pkg) fn on_disk(io: Io, path: List[u8]) -> u64 {
+    match io.sim {
+        Some(m) => m.modify(|inout s: Sim| -> u64 {
+            for n in s.nodes {
+                if n.on_disk && n.disk_path == path { return n.disk.len() as u64 }
+            }
+            0
+        })
+        None => 0
     }
 }
 
@@ -358,26 +385,31 @@ pub(pkg) fn write_at(io: Io, n: i32, data: List[u8], off: u64) -> Result[usize, 
 
 /// fsync (`data_only`: fdatasync). An error means that what was written since the last
 /// successful sync may never reach the disk, whatever a later sync says.
-pub(pkg) fn sync(io: Io, n: i32, data_only: bool) -> Result[bool, String] uses fs {
+pub(pkg) fn sync(io: Io, n: i32, data_only: bool) -> Result[bool, String] uses fs, clock {
     let m = match io.sim {
         None => { return if data_only { fd.sync_data(n) } else { fd.sync(n) } }
         Some(m) => m
     }
-    let (how, node, upto) = m.modify(|inout s: Sim| -> (i32, i64, u64) {
+    let (how, node, upto, wait) = m.modify(|inout s: Sim| -> (i32, i64, u64, i64) {
         let h = decide(inout s, SYNC)
         let i = match s.fds.get(n) {
             Some(i) => i as i64
             None => -1
         }
-        (h, i, s.next_id - 1)
+        (h, i, s.next_id - 1, s.sync_ms)
     })
     if how == HALTED { return Err(refused("sync", how)) }
+    if wait > 0 { time.sleep_ms(wait) }
     let r = if how != 0 { Err(refused("sync", how)) } else if data_only { fd.sync_data(n) } else { fd.sync(n) }
     let ok = r.is_ok()
-    m.modify(|inout s: Sim| -> bool {
-        if node >= 0 && !(ok && s.halted) { settle(inout s, node as usize, upto, ok) }
-        true
+    // a process that stopped while the fsync ran never learned how it ended: nothing is
+    // dropped and nothing counts as synced
+    let stopped = m.modify(|inout s: Sim| -> bool {
+        if s.halted { return true }
+        if node >= 0 { settle(inout s, node as usize, upto, ok) }
+        false
     })
+    if stopped { return Err(refused("sync", HALTED)) }
     r
 }
 

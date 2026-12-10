@@ -1,0 +1,389 @@
+//! Group commit: several threads write with `Always`, on kv.file's Sim (which knows what an
+//! fsync has covered and what a power loss leaves).
+//!
+//! - grouping: 16 threads, with every fsync made 10 ms slow, need fewer than half as many
+//!   fsyncs as they write blocks; each reads its own write back the moment `put` returns; a reader never
+//!   sees a state that is not yet on disk; a single writer still pays one fsync per write;
+//! - conditions: compare-and-set increments from 6 threads, none lost;
+//! - `sync()`, `compact()` and `close()` from another thread while the writers run;
+//! - a crash at any point: 60 runs of 6 writers, each run with the process stopping after a
+//!   random number of file operations, or an fsync or some other operation failing, then a
+//!   power loss (what was synced, or random parts of the rest too) and a reopen. Every write
+//!   that was acknowledged must be there with its version, every batch whole or absent, the
+//!   store sound and usable.
+//!
+//! The threads' order differs from run to run, so the output holds only what must not.
+
+import std.atomic
+import std.bytes
+import std.fs
+import std.task
+import std.time
+import kv
+import kv.file as vfs
+import kv.tests.util as util
+
+fn opts() -> kv.Options {
+    let mut o = kv.options()
+    o.node_bytes = 256
+    o.cache_bytes = 65536
+    o.auto_compact = false
+    o
+}
+
+fn key(thread: u64, i: u64, part: str) -> List[u8] {
+    let mut k = "t".bytes()
+    k.extend(bytes.from_u64(thread))
+    k.push(45)
+    k.extend(util.key(i, 4))
+    k.extend(part.bytes())
+    k
+}
+
+/// What one writer thread did: the writes that were acknowledged (their number in the
+/// thread and their version), and whether everything it could check was right.
+type Did = { acked: List[(u64, u64)], good: bool }
+
+/// Puts `n` keys of its own; after each `put` its value and version must read back.
+fn putter(st: kv.Store, thread: u64, n: u64) -> Did uses io, fs, clock {
+    let mut did = Did(List.new(), true)
+    for i in 0..n {
+        let k = key(thread, i, "")
+        match st.put(k, bytes.from_u64(i)) {
+            Ok(ver) => {
+                did.acked.push((i, ver))
+                match st.get(k) {
+                    Ok(Some(item)) => {
+                        if item.version != ver { did.good = false }
+                    }
+                    // another thread closed the store meanwhile (the test of close does)
+                    Err(kv.Closed) => {}
+                    _ => { did.good = false }
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    did
+}
+
+/// Until `stop`: what the store shows must be on disk already (the Sim's image of the file
+/// is at least as long as the state readers get), and the sequence never goes back.
+fn watcher(st: kv.Store, io: vfs.Io, data: List[u8], stop: atomic.Atomic) -> bool uses io, clock {
+    let mut good = true
+    let mut last: u64 = 0
+    while stop.load(atomic.SeqCst) == 0 {
+        match st.stats() {
+            Ok(s) => {
+                if s.file_bytes > vfs.on_disk(io, data) { good = false }
+                if s.sequence < last { good = false }
+                last = s.sequence
+                // every key is put once, so a state after n writes has n entries
+                if s.entries != s.sequence { good = false }
+            }
+            Err(_) => {}
+        }
+        time.sleep_ms(1)
+    }
+    good
+}
+
+fn grouping(dir: List[u8]) uses io, fs, clock, threads {
+    let io = vfs.faulty()
+    let st = kv.open_with(dir, opts(), io).unwrap()
+    let data = fs.join(dir, "data".bytes())
+    vfs.slow_sync(io, 10)
+    let stop = atomic.new(0)
+    let w = task.spawn_thread(|| -> bool { watcher(st, io, data, stop) })
+    let syncs0 = vfs.count(io, vfs.SYNC)
+    let writes0 = vfs.count(io, vfs.WRITE)
+    let mut ts: List[Task[Did]] = List.new()
+    for t in 0..16 {
+        let id = t as u64
+        ts.push(task.spawn_thread(|| -> Did { putter(st, id, 20) }))
+    }
+    let mut acked: u64 = 0
+    let mut good = true
+    let mut versions: List[bool] = List.new()
+    for i in 0..321 { versions.push(false) }
+    for t in ts {
+        let did = t.join()
+        if !did.good { good = false }
+        acked += did.acked.len() as u64
+        for (i, ver) in did.acked {
+            if ver == 0 || ver > 320 || versions[ver as usize] { good = false } else { versions[ver as usize] = true }
+        }
+    }
+    stop.store(1, atomic.SeqCst)
+    let on_disk_first = w.join()
+    let syncs = vfs.count(io, vfs.SYNC) - syncs0
+    let blocks = vfs.count(io, vfs.WRITE) - writes0
+    print("16 threads, 20 puts each: {acked} acknowledged, each with a version of its own and read back at once: {good}")
+    print("  blocks written: {blocks}; fsyncs fewer than half of that: {syncs * 2 < blocks}")
+    print("  a reader saw only states that were on disk, in order: {on_disk_first}")
+    let s = st.stats().unwrap()
+    print("  sequence {s.sequence}, {s.entries} entries, check: {st.check().is_ok()}")
+    // one writer: an fsync for each write, as before
+    let syncs1 = vfs.count(io, vfs.SYNC)
+    for i in 0..20 { st.put(key(99, i as u64, ""), bytes.from_u64(i as u64)).unwrap() }
+    print("  then one thread, 20 puts: {vfs.count(io, vfs.SYNC) - syncs1} fsyncs")
+    // writes that change nothing and refused ones wait for nothing when all is synced
+    let syncs2 = vfs.count(io, vfs.SYNC)
+    let was = st.delete("not there".bytes()).unwrap()
+    let refused = st.put_if(key(99, 0, ""), "x".bytes(), kv.Absent).is_err()
+    print("  a delete of a missing key and a refused put_if: {vfs.count(io, vfs.SYNC) - syncs2} fsyncs")
+    vfs.slow_sync(io, 0)
+    // the power goes with the store open
+    vfs.crash(io, 0)
+    let again = kv.open_with(dir, opts(), io).unwrap()
+    let s2 = again.stats().unwrap()
+    print("  after a power loss: sequence {s2.sequence}, {s2.entries} entries, check: {again.check().is_ok()}")
+    again.close().unwrap()
+}
+
+fn incrementer(st: kv.Store, n: u64) -> bool uses io, fs, clock {
+    let k = "counter".bytes()
+    let mut done: u64 = 0
+    while done < n {
+        let (cur, ver) = match st.get(k) {
+            Ok(Some(it)) => (bytes.parse_u64(it.value).unwrap(), it.version)
+            Ok(None) => (0, 0)
+            Err(_) => { return false }
+        }
+        match st.put_if(k, bytes.from_u64(cur + 1), kv.Version(ver)) {
+            Ok(_) => { done += 1 }
+            Err(kv.Conflict(_, now)) => {
+                // the version that won is one this thread can read by now
+                match st.version(k) {
+                    Ok(seen) => {
+                        if seen < now { return false }
+                    }
+                    Err(_) => { return false }
+                }
+            }
+            Err(_) => { return false }
+        }
+    }
+    true
+}
+
+fn conditions(dir: List[u8]) uses io, fs, clock, threads {
+    let io = vfs.faulty()
+    let mut o = opts()
+    o.auto_compact = true
+    o.compact_min_bytes = 30000
+    let st = kv.open_with(dir, o, io).unwrap()
+    vfs.slow_sync(io, 1)
+    let mut ts: List[Task[bool]] = List.new()
+    for t in 0..6 { ts.push(task.spawn_thread(|| -> bool { incrementer(st, 50) })) }
+    let mut others: List[Task[Did]] = List.new()
+    for t in 0..2 {
+        let id = t as u64
+        others.push(task.spawn_thread(|| -> Did { putter(st, id, 60) }))
+    }
+    let mut good = true
+    for t in ts {
+        if !t.join() { good = false }
+    }
+    let mut acked: u64 = 0
+    for t in others {
+        let did = t.join()
+        if !did.good { good = false }
+        acked += did.acked.len() as u64
+    }
+    let c = st.get("counter".bytes()).unwrap().unwrap()
+    let s = st.stats().unwrap()
+    print("6 threads, 50 compare-and-set increments each, beside 2 threads putting: the counter is {util.text(c.value)}; all as it should be: {good && acked == 120}")
+    print("  sequence {s.sequence} (300 increments and 120 puts), compacted meanwhile: {s.compactions > 0}, failed compactions: {s.compact_errors}, check: {st.check().is_ok()}")
+    vfs.slow_sync(io, 0)
+    vfs.crash(io, 0)
+    let again = kv.open_with(dir, o, io).unwrap()
+    let c2 = again.get("counter".bytes()).unwrap().unwrap()
+    print("  after a power loss: the counter is {util.text(c2.value)}, sequence {again.sequence().unwrap()}, check: {again.check().is_ok()}")
+    again.close().unwrap()
+}
+
+/// Whether every acknowledged write of the threads is in `st` with its version.
+fn all_there(st: kv.Store, dids: List[Did]) -> bool uses io {
+    let mut good = true
+    for t in 0..dids.len() {
+        for (i, ver) in dids[t].acked {
+            match st.get(key(t as u64, i, "")) {
+                Ok(Some(item)) => {
+                    if item.version != ver { good = false }
+                }
+                _ => { good = false }
+            }
+        }
+    }
+    good
+}
+
+fn upkeep(dir: List[u8]) uses io, fs, clock, threads {
+    let io = vfs.faulty()
+    let st = kv.open_with(dir, opts(), io).unwrap()
+    vfs.slow_sync(io, 1)
+    let mut ts: List[Task[Did]] = List.new()
+    for t in 0..6 {
+        let id = t as u64
+        ts.push(task.spawn_thread(|| -> Did { putter(st, id, 1000) }))
+    }
+    let mut good = true
+    for round in 0..4 {
+        time.sleep_ms(15)
+        if st.sync().is_err() { good = false }
+        // everything written before sync() was called is shown and on disk when it returns
+        time.sleep_ms(15)
+        if st.compact().is_err() { good = false }
+    }
+    let compactions = st.stats().unwrap().compactions
+    time.sleep_ms(15)
+    let closed = st.close()
+    let mut dids: List[Did] = List.new()
+    let mut acked: u64 = 0
+    for t in ts {
+        let did = t.join()
+        if !did.good { good = false }
+        acked += did.acked.len() as u64
+        dids.push(did)
+    }
+    print("6 threads putting while another calls sync() and compact() 4 times and then close(): sync and compact Ok: {good}, {compactions} compactions, close: {closed.is_ok()}")
+    let late = st.put(key(0, 0, ""), List.new())
+    print("  the writers were cut off by the close: {acked < 6000}; after it a put is refused: {late.is_err()}")
+    vfs.slow_sync(io, 0)
+    vfs.crash(io, 0)
+    let again = kv.open_with(dir, opts(), io).unwrap()
+    let s = again.stats().unwrap()
+    print("  after a power loss: every acknowledged write is there: {all_there(again, dids)}; nothing else: {s.entries == acked && s.sequence == acked}; check: {again.check().is_ok()}")
+    again.close().unwrap()
+}
+
+/// Writes batches of two keys of its own until `n` are tried; every error is passed over
+/// (the store may have failed, or the process stopped).
+fn batcher(st: kv.Store, thread: u64, n: u64) -> Did uses io, fs, clock {
+    let mut did = Did(List.new(), true)
+    for i in 0..n {
+        let mut b = kv.batch()
+        b.put(key(thread, i, "a"), bytes.from_u64(i))
+        b.put(key(thread, i, "b"), util.key(i, 300))
+        match st.write(b) {
+            Ok(ver) => { did.acked.push((i, ver)) }
+            Err(_) => {}
+        }
+        // some overwrites, so that the file has something to compact
+        if i % 4 == 3 {
+            let r = st.put("shared".bytes(), bytes.from_u64(thread * 1000 + i))
+        }
+    }
+    did
+}
+
+type Crashes = { runs: u64, stops: u64, sync_faults: u64, other_faults: u64, strict: u64, partial: u64, acked_some: u64, lost_some: u64, bad: u64 }
+
+fn one_crash(dir: List[u8], run: u64, inout r: util.Rng, inout c: Crashes) uses io, fs, clock, threads {
+    let io = vfs.faulty()
+    let mut o = opts()
+    o.auto_compact = true
+    o.compact_min_bytes = 12000
+    let mut dids: List[Did] = List.new()
+    let threads: u64 = 6
+    let each: u64 = 12
+    life(dir, io, o, run, inout r, inout c, inout dids, threads, each)
+    // the power goes
+    if run % 2 == 0 {
+        vfs.crash(io, 0)
+        c.strict += 1
+    } else {
+        vfs.crash(io, 1 + r.below(1000000))
+        c.partial += 1
+    }
+    let st = match kv.open_with(dir, o, io) {
+        Ok(s) => s
+        Err(e) => {
+            print("run {run}: the store does not open: {e}")
+            c.bad += 1
+            return
+        }
+    }
+    let mut good = st.check().is_ok()
+    let mut acked: u64 = 0
+    let mut whole: u64 = 0
+    for t in 0..threads {
+        for (i, ver) in dids[t as usize].acked {
+            acked += 1
+            let a = st.get(key(t, i, "a")).unwrap()
+            let b = st.get(key(t, i, "b")).unwrap()
+            match (a, b) {
+                (Some(x), Some(y)) => {
+                    if x.version != ver || y.version != ver || y.value != util.key(i, 300) { good = false }
+                }
+                _ => { good = false }
+            }
+        }
+        // a batch is there as a whole or not at all, acknowledged or not
+        for i in 0..each {
+            let a = st.version(key(t, i, "a")).unwrap()
+            let b = st.version(key(t, i, "b")).unwrap()
+            if a != b { good = false }
+            if a != 0 { whole += 1 }
+        }
+    }
+    if acked > 0 { c.acked_some += 1 }
+    if whole < threads * each { c.lost_some += 1 }
+    if whole < acked { good = false }
+    // and it is a store: a write, a reopen
+    if st.put("after".bytes(), "1".bytes()).is_err() { good = false }
+    st.close().unwrap()
+    let again = kv.open_with(dir, o, io).unwrap()
+    if again.get("after".bytes()).unwrap().is_none() || !again.check().is_ok() { good = false }
+    again.close().unwrap()
+    if !good {
+        print("run {run}: an acknowledged write is missing, a batch is there in part, or the store is not sound")
+        c.bad += 1
+    }
+}
+
+/// The store's life in one run: the fault is set, the threads write, the store is dropped
+/// as it is.
+fn life(dir: List[u8], io: vfs.Io, o: kv.Options, run: u64, inout r: util.Rng, inout c: Crashes, inout dids: List[Did], threads: u64, each: u64) uses io, fs, clock, threads {
+    let st = kv.open_with(dir, o, io).unwrap()
+    c.runs += 1
+    if run % 3 == 0 {
+        vfs.halt_after(io, 1 + r.below(500))
+        c.stops += 1
+    } else if run % 3 == 1 {
+        vfs.inject(io, vfs.SYNC, r.below(25), vfs.FAIL, 1)
+        c.sync_faults += 1
+    } else {
+        let kinds = List[vfs.WRITE, vfs.RENAME, vfs.SYNC_DIR, vfs.TRUNCATE, vfs.READ, vfs.OPEN]
+        vfs.inject(io, kinds[r.below(6) as usize], r.below(20), 1 + (r.below(3) as i32), 1 + r.below(2))
+        c.other_faults += 1
+    }
+    if run % 4 == 0 { vfs.slow_sync(io, 1) }
+    let mut ts: List[Task[Did]] = List.new()
+    for t in 0..threads {
+        let id = t
+        ts.push(task.spawn_thread(|| -> Did { batcher(st, id, each) }))
+    }
+    for t in ts { dids.push(t.join()) }
+}
+
+fn crashes(dir: List[u8]) uses io, fs, clock, threads {
+    let mut c = Crashes(0, 0, 0, 0, 0, 0, 0, 0, 0)
+    let mut r = util.rng(77)
+    for run in 0..60 {
+        let d = util.fresh("group-commit")
+        one_crash(d, run as u64, inout r, inout c)
+    }
+    print("6 threads writing batches, a fault, a power loss, a reopen, {c.runs} times: the process stopped in {c.stops}, an fsync failed in {c.sync_faults}, another operation in {c.other_faults}; {c.strict} power losses kept what was synced, {c.partial} random parts of the rest too")
+    print("  runs with acknowledged writes: {c.acked_some > 30}; runs that lost unacknowledged ones: {c.lost_some > 10}")
+    print("  runs with an acknowledged write missing, a batch in part or an unsound store: {c.bad}")
+}
+
+fn main() uses io, fs, clock, threads {
+    grouping(util.fresh("group-commit"))
+    conditions(util.fresh("group-commit"))
+    upkeep(util.fresh("group-commit"))
+    crashes(util.fresh("group-commit"))
+    let gone = fs.remove_all(util.fresh("group-commit"))
+}

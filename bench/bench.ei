@@ -27,6 +27,29 @@ fn line(what: str, n: u64, t0: i64) uses io, clock {
     print("{what}: {n} in {us / 1000} ms, {per / 100}.{per % 100 / 10}{per % 10} us each, {rate} per second")
 }
 
+/// `threads` threads each put `each` random keys into a new store with sync Always.
+fn writers(dir: List[u8], threads: u64, each: u64, v: List[u8]) uses fs, io, clock, threads {
+    let gone = fs.remove_all(dir)
+    let st = open(dir, kv.Always)
+    let t = time.mono_ns()
+    let mut hs: List[Task[u64]] = List.new()
+    for k in 0..threads {
+        let seed = 500 + k
+        hs.push(task.spawn_thread(|| -> u64 {
+            let mut rr = util.rng(seed)
+            let mut done: u64 = 0
+            for i in 0..each {
+                if st.put(util.key(rr.below(1000000), 15), v).is_ok() { done += 1 }
+            }
+            done
+        }))
+    }
+    let mut done: u64 = 0
+    for h in hs { done += h.join() }
+    let us = ((time.mono_ns() - t) / 1000) as u64
+    print("put, random keys, sync Always, {threads} threads writing: {done} in {us / 1000} ms, {done * 1000000 / us} per second together")
+    let closed = st.close().unwrap()
+}
 
 fn main() uses fs, io, clock, threads {
     let args = env.args()
@@ -54,6 +77,10 @@ fn main() uses fs, io, clock, threads {
     line("batch of 25 puts, sync Always (batches)", n2, t)
     let closed = st.close().unwrap()
     let gone2 = fs.remove_all(dir)
+
+    // ---- several threads writing, every write synced
+    for threads in List[1, 2, 4, 8, 16] { writers(dir, threads as u64, 4000 / (threads as u64), v) }
+    let gone2b = fs.remove_all(dir)
 
     // ---- the same without fsync, more of them
     let st2 = open(dir, kv.Never)

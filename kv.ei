@@ -23,6 +23,7 @@
 //! Capabilities: `fs` (files, fsync, the lock), `io` (reads and writes of descriptors,
 //! random bytes for a new file's salt) and `clock` (`Every(ms)` syncing).
 
+import std.atomic
 import std.bytes
 import std.fd
 import std.fs
@@ -241,19 +242,40 @@ type File = { fd: i32, own: Mutex[fd.Owned] }
 
 fn file_of(n: i32) -> File { File(n, Mutex.new(fd.own(n))) }
 
-/// The committed state readers start from. Replaced as a whole by each write.
-type Meta = { file: File, gen: u64, root: f.Ptr, seq: u64, count: u64, live: u64, size: u64, open: bool, compact_errors: u64 }
+/// A state of the store: the file, the root of the tree and the commit's numbers, and the
+/// length of the file up to that commit. The store's `meta` is the one readers start
+/// from; it is replaced as a whole.
+type Meta = { file: File, gen: u64, root: f.Ptr, seq: u64, count: u64, live: u64, size: u64, open: bool }
 
-/// What the one writer keeps: the end of the file, the offset up to which it was given to
-/// fsync, the last commit record's offset, the time of the last fsync, and whether a
-/// failed write left the file in an unknown state.
-type Writer = { end: u64, synced: u64, prev: u64, last_sync: i64, failed: bool }
+/// The state after the last block that was written, and how many blocks this handle has
+/// written (the last one's number). Changed only with the writer lock held. With `Always`
+/// it runs ahead of `meta` until an fsync covers it: readers get a state only when it is
+/// on disk. With `Every` and `Never` the two are the same.
+type Tip = { meta: Meta, written: u64 }
+
+/// What the one writer keeps beside the tip: the last commit record's offset and the time
+/// of the last fsync.
+type Writer = { prev: u64, last_sync: i64 }
+
+/// The fsync side: the number of the last block that is synced and published, whether
+/// someone is syncing (or replacing the file) right now, and the Parkers of those who wait
+/// for that to end. The Lock around it is held for a moment only, never during an fsync.
+type Syncer = { done: u64, busy: bool, waiters: List[sync.Parker] }
 
 type Config = { io: vfs.Io, read_only: bool, dir: List[u8], node_bytes: usize, inline_max: usize, salt: u64, sync: Sync, auto_compact: bool, compact_min: u64 }
 
 /// An open store. A handle: binding it, passing it and capturing it in a spawned closure
 /// all give the same store.
-pub type Store = { meta: Mutex[Meta], writer: sync.Lock[Writer], cache: tree.Cache, cfg: Config, lockfile: Mutex[fd.Owned] }
+///
+/// (`tip`, `syncer`, `done` and `synced` are the group commit's: see "the writer" below.
+/// `done` mirrors the syncer's number, `synced` is the offset up to which the current file
+/// is known to be on disk, `failed` is set for good when a write or an fsync left the file
+/// in an unknown state, `errors` counts failed automatic compactions.)
+pub type Store = { meta: Mutex[Meta], writer: sync.Lock[Writer], cache: tree.Cache, cfg: Config, lockfile: Mutex[fd.Owned], tip: Mutex[Tip], syncer: sync.Lock[Syncer], done: atomic.Atomic, synced: atomic.Atomic, failed: atomic.Atomic, errors: atomic.Atomic }
+
+fn store_of(meta: Meta, prev: u64, last_sync: i64, cache: tree.Cache, cfg: Config, lockfile: Mutex[fd.Owned]) -> Store {
+    Store(Mutex.new(meta), sync.lock(Writer(prev, last_sync)), cache, cfg, lockfile, Mutex.new(Tip(meta, 0)), sync.lock(Syncer(0, false, List.new())), atomic.new(0), atomic.new(meta.size as i64), atomic.new(0), atomic.new(0))
+}
 
 /// The state of a store at one moment: the reads of `Store`, unaffected by later writes.
 /// It costs nothing to keep except after a compaction, when it keeps the replaced file's
@@ -350,9 +372,8 @@ pub(pkg) fn open_with(dir: List[u8], opts: Options, io: vfs.Io) -> Result[Store,
     vfs.sync_dir(io, dir)?
     let c = found.c
     let cfg = Config(io, false, dir, head.node_bytes, head.node_bytes / 8, head.salt, opts.sync, opts.auto_compact, opts.compact_min_bytes)
-    let meta = Meta(file, 1, c.root, c.seq, c.count, c.live, end, true, 0)
-    let w = Writer(end, end, found.at, time.mono_ns(), false)
-    Ok(Store(Mutex.new(meta), sync.lock(w), cache, cfg, lockfile))
+    let meta = Meta(file, 1, c.root, c.seq, c.count, c.live, end, true)
+    Ok(store_of(meta, found.at, time.mono_ns(), cache, cfg, lockfile))
 }
 
 /// Opens the store in `dir` for reading only. The result is a `Store` whose reads,
@@ -399,8 +420,8 @@ pub(pkg) fn open_read_only_with(dir: List[u8], opts: Options, io: vfs.Io) -> Res
     let end = if found.at == 0 { f.HEADER_LEN } else { found.at + f.COMMIT_LEN }
     let c = found.c
     let cfg = Config(io, true, dir, head.node_bytes, head.node_bytes / 8, head.salt, Never, false, 0)
-    let meta = Meta(file, 1, c.root, c.seq, c.count, c.live, end, true, 0)
-    Ok(Store(Mutex.new(meta), sync.lock(Writer(end, end, found.at, 0, false)), cache, cfg, lockfile))
+    let meta = Meta(file, 1, c.root, c.seq, c.count, c.live, end, true)
+    Ok(store_of(meta, found.at, 0, cache, cfg, lockfile))
 }
 
 fn read_only() -> Error { invalid("the store is open read-only") }
@@ -628,6 +649,18 @@ fn holds(e: Expect, cur: u64) -> bool {
 /// What a write did: the store's sequence after it, and how many keys it changed.
 type Done = { seq: u64, changes: usize }
 
+/// What `commit` did with the writer lock held: a block written as number `ticket` (or,
+/// with `changes` 0, nothing to write on the state of block `ticket`), or a condition that
+/// does not hold on the state of block `ticket`.
+type Step = | Wrote(seq: u64, changes: usize, ticket: u64) | Refused(index: usize, version: u64, ticket: u64)
+
+fn is_always(st: Store) -> bool {
+    match st.cfg.sync {
+        Always => true
+        _ => false
+    }
+}
+
 fn apply(st: Store, b: Batch) -> Result[Done, Error] uses io, fs, clock {
     if b.ops.len() > MAX_BATCH_OPS { return Err(invalid("a batch has more than 1024 operations")) }
     let mut total: usize = 0
@@ -639,7 +672,20 @@ fn apply(st: Store, b: Batch) -> Result[Done, Error] uses io, fs, clock {
     }
     if total > MAX_BATCH_BYTES { return Err(invalid("a batch's keys and values are more than 16 MiB")) }
     let ops = b.ops
-    st.writer.modify(|inout w: Writer| -> Result[Done, Error] { commit(st, inout w, ops) })
+    let step = st.writer.modify(|inout w: Writer| -> Result[Step, Error] { commit(st, inout w, ops) })?
+    match step {
+        Wrote(seq, changes, ticket) => {
+            // with Always: not before an fsync covers the block (or the state it left as it was)
+            if is_always(st) { settle(st, ticket)? }
+            if changes > 0 { auto_compact(st) }
+            Ok(Done(seq, changes))
+        }
+        Refused(index, version, ticket) => {
+            // the version it names is one that is on disk
+            if is_always(st) { settle(st, ticket)? }
+            Err(Conflict(index, version))
+        }
+    }
 }
 
 impl Store {
@@ -733,7 +779,7 @@ impl Store {
     fn stats(self) -> Result[Stats, Error] {
         let m = self.meta.get()
         if !m.open { return Err(Closed) }
-        Ok(Stats(m.seq, m.count, m.size, m.live, m.gen - 1, m.compact_errors))
+        Ok(Stats(m.seq, m.count, m.size, m.live, m.gen - 1, self.errors.load(atomic.SeqCst) as u64))
     }
 
     /// Syncs, then releases the file and the lock. Every later call on the store (from any
@@ -742,49 +788,196 @@ impl Store {
     /// the store had failed before (there may be writes it could not sync).
     fn close(self) -> Result[bool, Error] uses io, fs, clock {
         let st = self
-        self.writer.modify(|inout w: Writer| -> Result[bool, Error] {
-            let m = st.meta.get()
-            if !m.open { return Err(Closed) }
-            if st.cfg.read_only {
-                st.meta.set(Meta(file_of(-1), m.gen, m.root, m.seq, m.count, m.live, m.size, false, m.compact_errors))
-                st.lockfile.set(fd.own(-1))
-                return Ok(true)
-            }
-            // a store that failed has writes it could not sync: closing it does not say otherwise
-            let r = if w.failed { Err(Failed) } else { sync_now(st, inout w) }
-            st.meta.set(Meta(file_of(-1), m.gen, m.root, m.seq, m.count, m.live, m.size, false, m.compact_errors))
-            st.lockfile.set(fd.own(-1))
-            r
-        })
+        self.writer.modify(|inout w: Writer| -> Result[bool, Error] { close_now(st, inout w) })
     }
 }
 
-// ---- the writer (everything below runs with the writer lock held)
+// ---- the writer
+//
+// One writer at a time: `commit`, `sync_now`, `compact_now` and `close_now` run with the
+// writer lock held, and only they change `tip`.
+//
+// Group commit (`Always`). A write is a block appended to the file and an fsync that
+// covers it. The block is written with the writer lock held; the fsync is not: the writer
+// lock is given back first, so that other writers append their blocks (each on the tip the
+// one before left) while an fsync runs. Blocks are numbered as they are written
+// (`Tip.written`, the "ticket" of a write). A writer then calls `settle(ticket)`: if an
+// fsync has covered its block meanwhile, it is done. If nobody is syncing, it becomes the
+// one who does: it reads the tip, fsyncs, publishes that tip as the state readers see, and
+// wakes the others. Every block written before the tip was read is in the file before that
+// fsync starts, so the fsync covers all of them. Otherwise it waits to be woken and looks
+// again. A single writer does what it always did: one write, one fsync.
+// What holds:
+// - a write returns `Ok` only after an fsync that started after its block was written;
+// - readers (and the write's own later reads) see a state only when it is on disk, so no
+//   one sees a write that an fsync failure then takes back;
+// - a condition is evaluated on the tip, which may not be on disk yet, so a write that
+//   changes nothing or is refused with `Conflict` waits for the fsync of the state it
+//   looked at before it returns;
+// - when an fsync fails the store has failed: the one that ran it returns `Io`, the
+//   writers waiting for it `Failed`, the file is cut back to the published state, and
+//   what was written beyond it is never shown.
+// With `Every` and `Never` nothing waits: a write is published with the writer lock held.
+//
+// "Syncing" is exclusive (`hold` and `release`, the `busy` flag of `Syncer`), and so are
+// the other things that must not run beside an fsync of the store's file: `sync()`, the
+// last sync of `close()`, and a compaction, which replaces the file. Those hold the writer
+// lock while they wait for the fsync side; who has the fsync side never waits for the
+// writer lock.
 
-fn sync_now(st: Store, inout w: Writer) -> Result[bool, Error] uses io, fs, clock {
-    let m = st.meta.get()
-    if !m.open { return Err(Closed) }
-    if st.cfg.read_only { return Err(read_only()) }
-    if w.failed { return Err(Failed) }
-    if w.synced == w.end { return Ok(true) }
-    match vfs.sync(st.cfg.io, m.file.fd, true) {
+fn failed(st: Store) -> bool { st.failed.load(atomic.SeqCst) != 0 }
+
+fn fail(st: Store) { st.failed.store(1, atomic.SeqCst) }
+
+fn synced(st: Store) -> u64 { st.synced.load(atomic.SeqCst) as u64 }
+
+fn take(inout s: Syncer) -> bool {
+    if s.busy { return false }
+    s.busy = true
+    true
+}
+
+/// Takes the fsync side: returns when nobody else has it. `release` gives it back.
+fn hold(st: Store) uses io, clock {
+    if st.syncer.modify(|inout s: Syncer| -> bool { take(inout s) }) { return }
+    let p = sync.parker()
+    while true {
+        let mine = st.syncer.modify(|inout s: Syncer| -> bool {
+            if take(inout s) { return true }
+            s.waiters.push(p)
+            false
+        })
+        if mine { break }
+        let woke = p.park(time.never())
+    }
+    // in no list: whoever woke it emptied the list first
+    p.close()
+}
+
+/// Gives the fsync side back and wakes everyone who waits for it. `done`: the number of
+/// the last block that is now synced and published (0: no news).
+fn release(st: Store, done: u64) uses io {
+    let woken = st.syncer.modify(|inout s: Syncer| -> bool {
+        s.busy = false
+        if done > s.done {
+            s.done = done
+            st.done.store(done as i64, atomic.SeqCst)
+        }
+        sync.wake_all(s.waiters)
+        s.waiters = List.new()
+        true
+    })
+}
+
+/// With the fsync side held: gives the file of `tip` to fsync and makes `tip` the state
+/// readers see. When the fsync fails the store has failed, and the file is cut back to
+/// `back_to` (the end of what may stay: the blocks after it are not acknowledged).
+fn flush(st: Store, tip: Tip, back_to: u64) -> Result[bool, Error] uses io, fs, clock {
+    if failed(st) { return Err(Failed) }
+    match vfs.sync(st.cfg.io, tip.meta.file.fd, true) {
         Ok(_) => {}
         Err(e) => {
             // what the disk holds is unknown now; a later fsync that succeeds would not say
-            w.failed = true
+            fail(st)
+            if back_to < tip.meta.size { let undone = vfs.truncate(st.cfg.io, tip.meta.file.fd, back_to) }
             return Err(Io(e))
         }
     }
-    w.synced = w.end
+    st.synced.store(tip.meta.size as i64, atomic.SeqCst)
+    st.meta.set(tip.meta)
+    Ok(true)
+}
+
+/// `flush`, and the fsync side given back with what it achieved.
+fn flush_and_release(st: Store, tip: Tip, back_to: u64) -> Result[bool, Error] uses io, fs, clock {
+    let r = flush(st, tip, back_to)
+    release(st, if r.is_ok() { tip.written } else { 0 })
+    r
+}
+
+/// What a writer that waits for its block's fsync does next: 0 nothing (the block is
+/// synced and published), 1 the fsync itself (it has the fsync side now), 2 wait (`p` is
+/// in the list when `listed`), 3 give up (the store failed).
+fn turn(st: Store, ticket: u64, p: sync.Parker, listed: bool) -> i32 {
+    st.syncer.modify(|inout s: Syncer| -> i32 {
+        if s.done >= ticket { return 0 }
+        if failed(st) { return 3 }
+        if take(inout s) { return 1 }
+        if listed { s.waiters.push(p) }
+        2
+    })
+}
+
+/// Returns when block `ticket` is synced and published: at once when an fsync has covered
+/// it, else after an fsync of everything written so far, its own or another writer's.
+/// Called without the writer lock.
+fn settle(st: Store, ticket: u64) -> Result[bool, Error] uses io, fs, clock {
+    if (st.done.load(atomic.SeqCst) as u64) >= ticket { return Ok(true) }
+    let mut next = turn(st, ticket, sync.no_parker(), false)
+    if next == 2 {
+        // someone else is syncing: wait for the end of that, as often as it takes
+        let p = sync.parker()
+        while true {
+            next = turn(st, ticket, p, true)
+            if next != 2 { break }
+            let woke = p.park(time.never())
+        }
+        p.close()
+    }
+    if next == 0 { return Ok(true) }
+    if next == 3 { return Err(Failed) }
+    // every block written before this moment is in the file: the fsync covers them all
+    let tip = st.tip.get()
+    let shown = st.meta.get().size
+    flush_and_release(st, tip, shown)
+}
+
+fn sync_now(st: Store, inout w: Writer) -> Result[bool, Error] uses io, fs, clock {
+    let tip = st.tip.get()
+    if !tip.meta.open { return Err(Closed) }
+    if st.cfg.read_only { return Err(read_only()) }
+    if failed(st) { return Err(Failed) }
+    hold(st)
+    if synced(st) == tip.meta.size {
+        release(st, 0)
+        return Ok(true)
+    }
+    let shown = st.meta.get().size
+    flush_and_release(st, tip, shown)?
     w.last_sync = time.mono_ns()
     Ok(true)
 }
 
-fn commit(st: Store, inout w: Writer, ops: List[Op]) -> Result[Done, Error] uses io, fs, clock {
+fn close_now(st: Store, inout w: Writer) -> Result[bool, Error] uses io, fs, clock {
+    let tip = st.tip.get()
+    if !tip.meta.open { return Err(Closed) }
+    hold(st)
+    let mut r: Result[bool, Error] = Ok(true)
+    let mut done: u64 = 0
+    if !st.cfg.read_only {
+        // a store that failed has writes it could not sync: closing it does not say otherwise
+        if failed(st) { r = Err(Failed) } else if synced(st) != tip.meta.size {
+            let shown = st.meta.get().size
+            r = flush(st, tip, shown)
+        }
+        if r.is_ok() { done = tip.written }
+    }
     let m = st.meta.get()
+    let gone = Meta(file_of(-1), m.gen, m.root, m.seq, m.count, m.live, m.size, false)
+    st.tip.set(Tip(gone, tip.written))
+    st.meta.set(gone)
+    st.lockfile.set(fd.own(-1))
+    release(st, done)
+    r
+}
+
+fn commit(st: Store, inout w: Writer, ops: List[Op]) -> Result[Step, Error] uses io, fs, clock {
+    let tip = st.tip.get()
+    let m = tip.meta
     if !m.open { return Err(Closed) }
     if st.cfg.read_only { return Err(read_only()) }
-    if w.failed { return Err(Failed) }
+    if failed(st) { return Err(Failed) }
+    let io = st.cfg.io
     let src = source(st, m)
     // the conditions, against the state before the batch (a key is in a batch once)
     let mut present: List[bool] = List.new()
@@ -804,7 +997,7 @@ fn commit(st: Store, inout w: Writer, ops: List[Op]) -> Result[Done, Error] uses
                 Some(h) => { cur = h.ver }
                 None => {}
             }
-            if !holds(ops[i].expect, cur) { return Err(Conflict(i, cur)) }
+            if !holds(ops[i].expect, cur) { return Ok(Refused(i, cur, tip.written)) }
         }
         present.push(cur != 0)
         match ops[i].action {
@@ -815,7 +1008,7 @@ fn commit(st: Store, inout w: Writer, ops: List[Op]) -> Result[Done, Error] uses
             Check => {}
         }
     }
-    if changes == 0 { return Ok(Done(m.seq, 0)) }
+    if changes == 0 { return Ok(Wrote(m.seq, 0, tip.written)) }
     let seq = m.seq + 1
     let mut t = tree.txn(m.root, m.count, m.live, st.cfg.node_bytes, st.cfg.inline_max)
     for i in 0..ops.len() {
@@ -828,67 +1021,87 @@ fn commit(st: Store, inout w: Writer, ops: List[Op]) -> Result[Done, Error] uses
         }
     }
     // one block: the new records, then the commit record that makes them the state
-    let mut b = tree.block(w.end, st.cfg.salt)
+    let mut b = tree.block(m.size, st.cfg.salt)
     let root = tree.emit_root(inout t, inout b)
-    let at = w.end + (b.out.len() as u64)
-    b.out.extend(f.encode_commit(f.Commit(seq, root, t.count, t.live, w.end, w.prev, w.synced), b.sums, at, st.cfg.salt))
-    let end = w.end + (b.out.len() as u64)
-    match tree.write_exact(st.cfg.io, m.file.fd, b.out, w.end) {
+    let at = m.size + (b.out.len() as u64)
+    b.out.extend(f.encode_commit(f.Commit(seq, root, t.count, t.live, m.size, w.prev, synced(st)), b.sums, at, st.cfg.salt))
+    let end = m.size + (b.out.len() as u64)
+    match tree.write_exact(io, m.file.fd, b.out, m.size) {
         Ok(_) => {}
         Err(e) => {
             // take back what was written of the block; if that fails too, stop writing
-            match vfs.truncate(st.cfg.io, m.file.fd, w.end) {
+            match vfs.truncate(io, m.file.fd, m.size) {
                 Ok(_) => {}
-                Err(_) => { w.failed = true }
+                Err(_) => { fail(st) }
             }
             return Err(Error.from(e))
         }
     }
+    let next = Tip(Meta(m.file, m.gen, root, seq, t.count, t.live, end, true), tip.written + 1)
     let now = time.mono_ns()
     let due = match st.cfg.sync {
-        Always => true
+        Always => false
         Every(ms) => (now - w.last_sync) / 1000000 >= ms
         Never => false
     }
     if due {
-        match vfs.sync(st.cfg.io, m.file.fd, true) {
-            Ok(_) => {}
-            Err(e) => {
-                w.failed = true
-                let undone = vfs.truncate(st.cfg.io, m.file.fd, w.end)
-                return Err(Io(e))
-            }
-        }
-        w.synced = end
+        // synced here, before anyone sees it; a failure takes the block back
+        hold(st)
+        flush_and_release(st, next, m.size)?
         w.last_sync = now
+    } else if !is_always(st) {
+        st.meta.set(next.meta)
     }
     w.prev = at
-    w.end = end
-    let mut errors = m.compact_errors
-    st.meta.set(Meta(m.file, m.gen, root, seq, t.count, t.live, end, true, errors))
-    if st.cfg.auto_compact && end >= st.cfg.compact_min && end / 3 > t.live {
-        match compact_now(st, inout w) {
-            Ok(_) => {}
-            Err(_) => {
-                // the write itself is done; the failure is counted (`stats`) and the next
-                // write tries again
-                errors += 1
-                let cur = st.meta.get()
-                st.meta.set(Meta(cur.file, cur.gen, cur.root, cur.seq, cur.count, cur.live, cur.size, cur.open, errors))
-            }
-        }
-    }
-    Ok(Done(seq, changes))
+    st.tip.set(next)
+    Ok(Wrote(seq, changes, next.written))
+}
+
+fn wasteful(st: Store, m: Meta) -> bool { m.size >= st.cfg.compact_min && m.size / 3 > m.live }
+
+/// After a write: compacts when the file has grown enough (`Options.auto_compact`). A
+/// failure does not concern the write, which is done; it is counted (`stats`) and the next
+/// write tries again.
+fn auto_compact(st: Store) uses io, fs, clock {
+    if !st.cfg.auto_compact || !wasteful(st, st.meta.get()) { return }
+    let failure = st.writer.modify(|inout w: Writer| -> bool {
+        let tip = st.tip.get()
+        if !tip.meta.open || failed(st) || !wasteful(st, tip.meta) { return false }
+        compact_now(st, inout w).is_err()
+    })
+    if failure { let n = st.errors.add(1, atomic.SeqCst) }
 }
 
 /// Writes the current tree into `data.tmp`, syncs it, renames it over `data` and makes it
 /// the store's file. The new file's one commit record carries the same sequence: the
 /// entries and their versions are unchanged.
 fn compact_now(st: Store, inout w: Writer) -> Result[bool, Error] uses io, fs, clock {
-    let m = st.meta.get()
-    if !m.open { return Err(Closed) }
+    let tip = st.tip.get()
+    if !tip.meta.open { return Err(Closed) }
     if st.cfg.read_only { return Err(read_only()) }
-    if w.failed { return Err(Failed) }
+    if failed(st) { return Err(Failed) }
+    // no fsync of the old file runs, and no state of it is published, while it is replaced
+    hold(st)
+    let mut done: u64 = 0
+    let r = replace_file(st, tip, inout done)
+    release(st, done)
+    w.prev = r?
+    w.last_sync = time.mono_ns()
+    Ok(true)
+}
+
+/// The compaction, with the writer lock and the fsync side held; the offset of the new
+/// file's commit record. `done` gets the number of the last block that is synced and
+/// published when it returns, also when it returns an error.
+fn replace_file(st: Store, tip: Tip, inout done: u64) -> Result[u64, Error] uses io, fs, clock {
+    // with Always other writers' blocks may be waiting for their fsync: they get it first,
+    // so that what the new file holds is acknowledged whatever happens to the rename
+    if is_always(st) && synced(st) != tip.meta.size {
+        let shown = st.meta.get().size
+        flush(st, tip, shown)?
+        done = tip.written
+    }
+    let m = tip.meta
     let tmp = child(st.cfg.dir, "data.tmp")
     let path = child(st.cfg.dir, "data")
     let io = st.cfg.io
@@ -917,28 +1130,28 @@ fn compact_now(st: Store, inout w: Writer) -> Result[bool, Error] uses io, fs, c
         Err(e) => {
             // the old file has lost its name and the new one cannot be opened: reads go
             // on from the old one, writes would be lost with it
-            w.failed = true
+            fail(st)
             return Err(Io(e))
         }
     }
     let end = built.at + f.COMMIT_LEN
-    w.end = end
-    w.synced = end
-    w.prev = built.at
-    w.last_sync = time.mono_ns()
-    st.meta.set(Meta(file, m.gen + 1, built.c.root, m.seq, m.count, built.c.live, end, true, m.compact_errors))
+    let next = Tip(Meta(file, m.gen + 1, built.c.root, m.seq, m.count, built.c.live, end, true), tip.written)
+    st.synced.store(end as i64, atomic.SeqCst)
+    st.tip.set(next)
+    st.meta.set(next.meta)
+    done = tip.written
     match vfs.sync_dir(io, st.cfg.dir) {
-        Ok(_) => Ok(true)
+        Ok(_) => Ok(built.at)
         Err(e) => {
             // the new file has the name, but the rename may not survive a crash: a write
             // added now could be lost with it
-            w.failed = true
+            fail(st)
             Err(Io(e))
         }
     }
 }
 
-fn rebuild(st: Store, m: Meta, n: i32) -> Result[Found, Error] uses io, fs {
+fn rebuild(st: Store, m: Meta, n: i32) -> Result[Found, Error] uses io, fs, clock {
     let io = st.cfg.io
     tree.write_exact(io, n, f.encode_header(st.cfg.node_bytes, st.cfg.salt), 0)?
     let mut b = tree.builder(io, n, f.HEADER_LEN, st.cfg.salt, st.cfg.node_bytes)
