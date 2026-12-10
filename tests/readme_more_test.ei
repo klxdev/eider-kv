@@ -1,0 +1,116 @@
+//! The examples of README.md's sections "Transactions" and "Salvage": each code block
+//! there is a part of this file, character for character. (The other examples are in
+//! readme_test.ei.) Run on stores under target/.
+
+import std.bytes
+import std.fs
+import kv
+import kv.tests.oracle as oracle
+import kv.tests.util as util
+
+fn balance(item: Option[kv.Item]) -> u64 {
+    match item {
+        Some(it) => bytes.parse_u64(it.value).unwrap()
+        None => 0
+    }
+}
+
+fn transfer(st: kv.Store, from: List[u8], to: List[u8], amount: u64) -> Result[bool, kv.Error] uses fs, io, clock {
+    while true {
+        let mut t = st.begin()?
+        let a = balance(t.get(from)?)
+        let b = balance(t.get(to)?)
+        if a < amount {
+            t.rollback()
+            return Ok(false)
+        }
+        let p1 = t.put(from, bytes.from_u64(a - amount))?
+        let p2 = t.put(to, bytes.from_u64(b + amount))?
+        match t.commit() {
+            Ok(_) => return Ok(true)
+            Err(kv.Conflict(_, _)) => {}       // an account was changed meanwhile: once more
+            Err(e) => return Err(e)
+        }
+    }
+    Ok(false)
+}
+
+fn reads(st: kv.Store) -> Result[bool, kv.Error] uses fs, io, clock {
+    let mut t = st.begin()?
+    let p = t.put("job/3".bytes(), "new".bytes())?
+    let d = t.delete("job/1".bytes())?
+    let mine = t.get("job/3".bytes())?.unwrap()               // its own put: version kv.PENDING
+    let jobs = t.scan(kv.prefix("job/".bytes()))?             // job/2 from the store, job/3 from itself
+    let outside = st.get("job/3".bytes())?.is_none()          // nobody else sees it before the commit
+    print("{jobs.len()} jobs in the transaction, pending: {mine.version == kv.PENDING}, hidden: {outside}")
+    let version = t.commit()?
+    print("committed as version {version}")
+    Ok(true)
+}
+
+fn levels(st: kv.Store) -> Result[bool, kv.Error] uses fs, io, clock {
+    let mut t = st.begin_with(kv.SnapshotIsolation)?
+    let n = t.scan(kv.prefix("job/".bytes()))?.len()
+    let p = t.put("jobs".bytes(), bytes.from_u64(n as u64))?
+    let other = st.put("job/9".bytes(), "new".bytes())?        // a write by someone else, meanwhile
+    let done = t.commit().is_ok()                             // true: this level does not check reads
+    print("committed a count of {n} beside a new job: {done}")
+    Ok(true)
+}
+
+fn salvaged(damaged: List[u8], fresh: List[u8]) -> Result[bool, kv.Error] uses fs, io, clock {
+    let report = kv.salvage(damaged, fresh)?
+    print("the state of sequence {report.sequence}: {report.entries} entries written, {report.expected} expected")
+    if !report.complete() {
+        for l in report.lost {
+            print("a range of keys could not be read: its {l.entries} entries are as of sequence {l.sequence}")
+        }
+    }
+    let st = kv.open(fresh, kv.options())?
+    print("the new store: {st.len()?} entries, sequence {st.sequence()?}")
+    st.close()?
+    Ok(true)
+}
+
+fn run(dir: List[u8], broken: List[u8], fresh: List[u8]) -> Result[bool, kv.Error] uses fs, io, clock {
+    let mut o = kv.options()
+    o.node_bytes = 256
+    let st = kv.open(dir, o)?
+    let v1 = st.put("account/a".bytes(), "100".bytes())?
+    let v2 = st.put("account/b".bytes(), "100".bytes())?
+    let moved = transfer(st, "account/a".bytes(), "account/b".bytes(), 30)?
+    let refused = transfer(st, "account/a".bytes(), "account/b".bytes(), 500)?
+    let a = balance(st.get("account/a".bytes())?)
+    let b = balance(st.get("account/b".bytes())?)
+    print("moved 30: {moved}; moved 500: {refused}; a has {a}, b has {b}")
+    let v3 = st.put("job/1".bytes(), "old".bytes())?
+    let v4 = st.put("job/2".bytes(), "old".bytes())?
+    reads(st)?
+    levels(st)?
+    for i in 0..60 {
+        let v = st.put(util.key(i as u64, 3), "a value that fills the leaves of this small store".bytes())?
+    }
+    st.close()?
+    // the store with 300 bytes of a leaf of its tree zeroed
+    let mut img = fs.read(fs.join(dir, "data".bytes())).unwrap()
+    let (at, last) = oracle.last_commit(img)
+    let leaf = oracle.live(img, last.root).leaves[2]
+    oracle.zero(inout img, leaf.off, leaf.off + 300)
+    oracle.plant(broken, img)
+    salvaged(broken, fresh)?
+    Ok(true)
+}
+
+fn main() uses fs, io, clock {
+    let dir = util.fresh("readme-more")
+    let broken = util.fresh("readme-more-broken")
+    let fresh = util.fresh("readme-more-fresh")
+    let gone = fs.remove_all(fresh)
+    match run(dir, broken, fresh) {
+        Ok(_) => {}
+        Err(e) => print(e)
+    }
+    let g1 = fs.remove_all(dir)
+    let g2 = fs.remove_all(broken)
+    let g3 = fs.remove_all(fresh)
+}

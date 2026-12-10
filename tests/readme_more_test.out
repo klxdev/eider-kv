@@ -1,0 +1,8 @@
+moved 30: true; moved 500: false; a has 70, b has 130
+2 jobs in the transaction, pending: true, hidden: true
+committed as version 6
+committed a count of 2 beside a new job: true
+the state of sequence 68: 65 entries written, 66 expected
+a range of keys could not be read: its 8 entries are as of sequence 27
+a range of keys could not be read: its 0 entries are as of sequence 27
+the new store: 65 entries, sequence 68

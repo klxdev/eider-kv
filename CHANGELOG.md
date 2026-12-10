@@ -3,6 +3,16 @@
 eider-kv's versions (semver). Before 1.0 the MAJOR.MINOR is the Eider toolchain's it goes
 with (`eider` in eider.toml), the PATCH its own.
 
+## 0.10.2
+
+Additions; every 0.10.1 function keeps its signature and its behaviour, and the file format is unchanged (0.10.0, 0.10.1 and 0.10.2 read and write each other's stores). More follow-ups of eider-lang #275.
+
+- Interactive write transactions. `st.begin()` gives a `Txn` with `get`, `version` and `scan` that read the state of the moment it began plus its own writes, `put` and `delete` that stay in memory, `commit`, which applies them as one atomic write or returns `Conflict` and applies nothing, and `rollback`. Nothing is locked: a commit checks what the transaction depends on, under the writer's lock, the way a conditional batch does. Two levels (`st.begin_with(level)`): `kv.Serializable`, the default, checks every key the transaction read and repeats every scan it made (no lost update, no write skew, no phantom); `kv.SnapshotIsolation` checks only the keys it writes (no lost update; write skew is possible). README, "Transactions", has the precise rules, what a `Conflict` names, the costs and the limits (`kv.MAX_TXN_READS`, `kv.PENDING`).
+- `kv.salvage(src, dst)`, and `tools/salvage.ei` as a program: reads a damaged store and writes every entry that still passes its checksums into a new store. It takes the newest state whose commit record holds; where a node or a value of that state is damaged, the range of keys below it is filled from the newest earlier state that the file still has for it, and the returned `Salvage` lists each such range with the sequence its entries are from, and counts the damage. It never returns an entry that was not written. It cannot recover a file whose header has lost its salt (one changed bit there is repaired). README, "Salvage".
+- README, corrected: what `open` does with a damaged record depends on the sync option. With `Every(ms)` and `Never`, `open` verifies every write since the last fsync and goes back to the write before the first damaged one, which can be many writes back, without an error; the README said that such damage shows as `Corrupt` on reads. The behaviour is as it was; `salvage` is the way to get at what `open` passes over, and must run before an `open` for writing cuts the file.
+- Tests: `txn_test` (the cases, both levels), `txn_model_test` (interleaved transactions against a model), `txn_fault_test` (commits and reads on the fault layer, power losses), `txn_concurrent_test` (tasks and threads; also under ThreadSanitizer), `salvage_test` (named damage and 2640 randomly damaged files against the model of every state), `salvage_fault_test` (faults and power losses during a salvage, 900 episodes), `readme_more_test`.
+- Not in this release: a timer for `Every(ms)`. A thread that syncs must hold the store, and a thread's handle is joined when it is dropped, so a store that is not closed would keep its process from ending; `open` would also need the `threads` capability. `Every(ms)` is as before: a program that needs the bound without a following write calls `sync()` from a timer of its own.
+
 ## 0.10.1
 
 Additions; every 0.10.0 function keeps its signature, and the file format is unchanged (0.10.0 and 0.10.1 read and write each other's stores). The follow-ups of eider-lang #275.

@@ -19,7 +19,7 @@ In your package's `eider.toml`:
 ```toml
 [deps.kv]
 git = "https://github.com/klxdev/eider-kv.git"
-version = "0.10.1"
+version = "0.10.2"
 # files and fsync, descriptor reads and writes, the clock of the Every(ms) sync option
 uses = ["clock", "fs", "io"]
 ```
@@ -132,7 +132,7 @@ A `Query` is a range of keys (`lo` included, `hi` excluded), a direction and a l
 
 A `Snapshot` has the reads of `Store` (`get`, `version`, `scan`, `cursor`, `len`, `sequence`) on the state of the moment it was taken. Taking one copies a pointer to the tree's root; no data is copied. Every single read of `Store` (one `get`, one `scan`, one cursor) also works on one consistent state.
 
-There is no interactive write transaction. A transaction that reads and then writes is done optimistically: read from a snapshot, build a batch whose conditions name the versions that were read, and try again when it fails with `Conflict`:
+A transaction that reads and then writes can be made by hand, optimistically: read from a snapshot, build a batch whose conditions name the versions that were read, and try again when it fails with `Conflict`:
 
 ```eider
 fn increment(st: kv.Store, key: List[u8]) -> Result[u64, kv.Error] uses fs, io, clock {
@@ -157,7 +157,77 @@ fn increment(st: kv.Store, key: List[u8]) -> Result[u64, kv.Error] uses fs, io, 
 }
 ```
 
-The batch can hold `check` operations for keys that were only read, which makes the whole transaction serializable: it is applied only if nothing it read has changed.
+The batch can hold `check` operations for keys that were only read, which makes the whole transaction serializable: it is applied only if nothing it read has changed. `Store.begin` (next section) keeps this book for you, and for scans too, which a batch has no condition for.
+
+### Transactions
+
+```eider
+fn transfer(st: kv.Store, from: List[u8], to: List[u8], amount: u64) -> Result[bool, kv.Error] uses fs, io, clock {
+    while true {
+        let mut t = st.begin()?
+        let a = balance(t.get(from)?)
+        let b = balance(t.get(to)?)
+        if a < amount {
+            t.rollback()
+            return Ok(false)
+        }
+        let p1 = t.put(from, bytes.from_u64(a - amount))?
+        let p2 = t.put(to, bytes.from_u64(b + amount))?
+        match t.commit() {
+            Ok(_) => return Ok(true)
+            Err(kv.Conflict(_, _)) => {}       // an account was changed meanwhile: once more
+            Err(e) => return Err(e)
+        }
+    }
+    Ok(false)
+}
+```
+
+`st.begin()` gives a `Txn`: an interactive write transaction. (`balance` is the example's helper that reads a number from an item.) It reads the state of the moment it began, plus its own writes:
+
+```eider
+    let mut t = st.begin()?
+    let p = t.put("job/3".bytes(), "new".bytes())?
+    let d = t.delete("job/1".bytes())?
+    let mine = t.get("job/3".bytes())?.unwrap()               // its own put: version kv.PENDING
+    let jobs = t.scan(kv.prefix("job/".bytes()))?             // job/2 from the store, job/3 from itself
+    let outside = st.get("job/3".bytes())?.is_none()          // nobody else sees it before the commit
+    print("{jobs.len()} jobs in the transaction, pending: {mine.version == kv.PENDING}, hidden: {outside}")
+    let version = t.commit()?
+    print("committed as version {version}")
+```
+
+- `get`, `version` and `scan` (every `Query`, both directions, limits) see the snapshot taken by `begin`, without the keys the transaction deleted and with the items it put. An item it put has the version `kv.PENDING` until the commit gives it one. There is no cursor on a transaction; a `scan` holds its result in memory.
+- `put` and `delete` stay in memory. Nothing reaches the file, and no other reader sees anything, before `commit`.
+- `commit` applies all puts and deletes as one write, exactly as a batch is one write (atomic, one version, the store's sync option, the same behaviour under I/O errors), if the checks of the isolation level hold. If one does not, it returns `Conflict` and nothing is applied. It returns the new version; for a transaction without writes it checks nothing, writes nothing and returns the sequence of its snapshot.
+- `rollback` drops the transaction. A `Txn` that is simply dropped was never there. After `commit` (whatever it returned) or `rollback` the transaction has ended and its calls return `Invalid`.
+- Nothing is locked and nothing waits. A transaction that is open holds a snapshot and memory, nothing else; any number can be open at once, on any tasks and threads. A `Txn` is a value that belongs to the task that uses it (like a `Batch`), not a shared handle.
+
+**The isolation level** is the argument of `st.begin_with(level)`; `st.begin()` is `begin_with(kv.Serializable)`.
+
+`kv.Serializable`. `commit` succeeds only if everything the transaction read from the store is, at the moment of the commit, as it was read: every key that `get` or `version` looked at has the version it had (an absent key is still absent), and every `scan` would find the same keys with the same versions (the scan is made again with its range, direction and limit; a key that appeared, disappeared or changed inside what the scan covered fails the commit, a key outside the range does not, and neither does a key beyond the last entry of a scan that its limit ended, except that such a scan covers one more entry of the store for every key in its range that the transaction had written itself by then). The check and the write happen with no other write in between. So a transaction that commits has the result it would have had if it had run alone at the moment of its commit, and a transaction without writes has the result of running alone at the moment it began. Together: the committed transactions are equivalent to running one after the other, in an order that agrees with real time (strict serializability). In particular:
+
+- no dirty read (uncommitted writes are in the memory of their transaction only) and no non-repeatable read or phantom inside a transaction (all reads are of one snapshot);
+- no lost update: of two transactions that read an item and write it, the second to commit gets `Conflict`;
+- no write skew: of two transactions that read the same two items and each write one of them, the second to commit gets `Conflict`;
+- no phantom: a transaction that scanned a range fails if another one has added, removed or changed a key in what the scan covered.
+
+Reads of the transaction's own writes are not reads of the store and are not checked. A write to a key the transaction never read (a blind write) is not checked either: it overwrites whatever is there, as a `put` does. What is checked is versions, not values: a key that was changed and changed back fails the commit.
+
+`kv.SnapshotIsolation`. `commit` succeeds only if none of the keys the transaction **writes** was changed by a write that committed after the transaction began (the first committer wins; blind writes included). Reads are not checked and not remembered. This still prevents dirty reads, non-repeatable reads, phantoms inside the transaction and lost updates, and it **allows write skew**: two transactions that read the same items and write different ones both commit, and a transaction that scanned a range commits although a key was added to the range meanwhile, as long as it does not write that key. It is cheaper (nothing to remember, no scan repeated at the commit) and fails less often; use it when the rule the transaction must keep is about the keys it writes.
+
+```eider
+    let mut t = st.begin_with(kv.SnapshotIsolation)?
+    let n = t.scan(kv.prefix("job/".bytes()))?.len()
+    let p = t.put("jobs".bytes(), bytes.from_u64(n as u64))?
+    let other = st.put("job/9".bytes(), "new".bytes())?        // a write by someone else, meanwhile
+    let done = t.commit().is_ok()                             // true: this level does not check reads
+    print("committed a count of {n} beside a new job: {done}")
+```
+
+**`Conflict(index, version)` from a commit.** `index` counts what the transaction touched: the keys in the order they were first read or written (from 0), then the scans in the order they were made. For a key, `version` is the version the key has now (0: absent); for a scan, the store's sequence. Nothing was written; begin again and repeat the work, as the first example does. Conflicts are the only way transactions meet: there is no waiting and so no deadlock, but also no fairness, and a long transaction that reads much-written keys can lose every time (see "What is not guaranteed").
+
+**Costs and limits.** `begin` costs what a snapshot costs. A transaction writes at most what a batch may: 1024 keys and 16 MiB of keys and values (`Invalid` from the `put` that would exceed it; the transaction goes on without it). A `Serializable` transaction remembers each key it read (the key and a version) and each scan (the query and a 64-bit sum, not the entries), at most 65536 of them together (`kv.MAX_TXN_READS`; `Invalid` from the read that would exceed it). Its commit holds the writer's lock while it looks up every key it read and repeats every scan, so a transaction that scanned a large range makes every writer wait for that scan once more: scan narrow ranges, or use limits, in transactions that write. An I/O error during `commit` is the error of a write (see "When the operating system fails"): after it the transaction has ended, and whether its writes were applied is what the store says after it is opened again, all of them or none.
 
 ### Partition key and sort key
 
@@ -217,18 +287,65 @@ The batch can hold `check` operations for keys that were only read, which makes 
 
 `open_read_only` gives a `Store` that reads (`get`, `version`, `scan`, `cursor`, `len`, `snapshot`, `check`, `stats`) and returns `Invalid` for every write, `sync` and `compact`. It writes nothing at all: the files are opened for reading, so a read-only directory or file system is enough; nothing is created; where `open` would cut the file back after a crash, it reads up to the last complete write and leaves the rest, and a leftover `data.tmp`, where they are. It takes a shared `flock` on `LOCK`: read-only opens do not exclude each other, in one process or several; `open` fails with `Locked` while one of them is open, and `open_read_only` fails with `Locked` while an `open` holds the store. So the store a read-only open sees never changes. A directory that `open` never made a store in is `Io`. Of the options only `cache_bytes` is used. It needs the capabilities `fs` and `io`.
 
+### Salvage
+
+```eider
+    let report = kv.salvage(damaged, fresh)?
+    print("the state of sequence {report.sequence}: {report.entries} entries written, {report.expected} expected")
+    if !report.complete() {
+        for l in report.lost {
+            print("a range of keys could not be read: its {l.entries} entries are as of sequence {l.sequence}")
+        }
+    }
+    let st = kv.open(fresh, kv.options())?
+```
+
+`kv.salvage(src, dst)` reads the store in the directory `src`, whose file may be damaged (changed bits, zeroed or unreadable sectors, a file cut short, a damaged header), and writes every entry that can still be verified into a new store in the directory `dst`. `tools/salvage.ei` is the same as a program:
+
+```sh
+eider eiderc build tools/salvage.ei -o target/salvage && target/salvage <damaged dir> <new dir>
+```
+
+(exit status 0: everything recovered; 1: ranges were lost, they are listed; 2: nothing was written).
+
+**Run it before `open`, on a copy if you can.** `open` on a damaged file can go back to a much older state than the file still holds, and an `open` for writing cuts the file there, which destroys what `salvage` would have recovered (see "No repair" under "What is not guaranteed"). `salvage` only reads `src` (it takes the shared lock that `open_read_only` takes when `src` has a `LOCK` file, so it fails with `Locked` while the store is open for writing) and never changes it.
+
+What it does, and what the `Salvage` it returns says:
+
+- **Which state.** It finds the newest commit record in the file that holds (its own checksum, over the checksums of the records of its write) and walks the tree of that state. `sequence` is that state's sequence, `expected` the number of entries it had, and `tail_bytes` what lies in the file after it: a write that a crash interrupted, or newer writes whose commit records are damaged. Those newer writes are not recovered.
+- **What is copied.** Every entry it can reach through records whose checksums hold, with its key, value and version. `entries` is the number of entries in the new store. The new store has the sequence `sequence`; it is written like a compacted file, synced, and renamed into place before `salvage` returns.
+- **What is lost, and what stands in for it.** Where a node of the tree or a value's record is damaged, the range of keys below it cannot be read in that state. Each such range is in `lost`, in key order: `lo` (included) to `hi` (excluded; no upper end when `bounded` is false). For each, `salvage` goes to the newest earlier state in the file that was complete before the damaged record was written, and copies the range from there, with the same rule for damage it meets on the way. `Lost.sequence` is the sequence of the state the range's `entries` entries come from; 0 with no entries means the file has no earlier state of the range (always so in a store that was just compacted). So **inside a lost range the new store can hold older values, miss keys that were added later, and hold keys that were deleted later; `older` counts these entries, and outside the lost ranges the new store holds exactly the state `sequence`.** `complete()` is true when no range was lost. An entry inside a lost range that happens to be unchanged since the earlier state is counted in `older` like the others; the report does not tell them apart.
+- **Counters.** `damaged`: records that were needed and did not pass their checksum. `read_errors`: reads the operating system refused; a read that is refused is tried again in pieces of 4096 bytes, and each piece that is refused again is counted here and treated as damage. `header_repaired`: see below. `unordered`: entries left out because their keys were out of order, which records that pass their checksums never are (the tests have never seen it).
+
+What is promised, and tested against a model of every state the damaged store ever had (2640 damaged files in `tests/salvage_test.ei`, 900 fault episodes in `tests/salvage_fault_test.ei`):
+
+- Every entry in the new store was written to the old one with that key, that value and that version. Nothing is invented and no value is put under another key or version.
+- Outside the lost ranges the new store is exactly the state `sequence`; inside a lost range it is exactly the state `Lost.sequence` of that range, and `Lost.sequence` is below `sequence`.
+- If the file is not damaged, the new store is the last complete state and the report is complete: `salvage` of a healthy store is a copy of what `open` would find, except as the next list says for a file that lost power.
+- An error (`Io`, `Corrupt`, `Invalid`, `Locked`) leaves no store in `dst`: the new file is written under the name `data.tmp` and renamed when it is whole and synced. The one exception: when the fsync of the directory after the rename fails and the removal of the file fails too, the complete new store stays in `dst` although the call returned `Io`.
+
+What is not promised:
+
+- **A file without its salt is lost.** Every checksum depends on a random number in the file's header. If the header is damaged, `salvage` tries the salt as it stands and with each single bit changed, and takes one with which a commit record holds (`header_repaired`). If more of the header is gone (its first sector zeroed, say), nothing in the file can be verified and `salvage` returns `Corrupt`. The header is written once, when the file is made.
+- **The newest writes can be missing**, when their commit records are damaged or the file is cut (`tail_bytes`); and a lost range falls back as far as the damage reaches. With `Never` or a long `Every(ms)`, a store that is rarely compacted keeps many earlier states to fall back on; a just-compacted store has none.
+- **Not the acknowledged-as-durable state after a power loss with unsynced writes.** `open` accepts a write only if every write since the last fsync before it is whole, because after a power loss a later block can be in the file without an earlier one. `salvage` cannot insist on that (damage in an old block would then hide everything after it), so it reports it: `history_verified` is true when the salvaged state is tied to the last fsync it knows of by whole blocks, as `open` requires. When it is false and the file went through a power loss, the salvaged state can be one that `open` would have refused: built on a write that was lost, or, after a failed write whose bytes stayed in the file, one that was never acknowledged. Its entries are still entries the store wrote. In the fault tests, which do exactly this, every salvaged state was one the store had been in.
+- **No judgment about which state you want.** `salvage` takes the newest state it can verify. It does not merge states by key (taking each key's newest readable version from anywhere in the file would mix states of different moments, and bring back deleted keys, with nothing to say so), and it does not use leaves it cannot reach from a root: under a damaged branch, newer leaves that are intact but only reachable through it are not used; the range comes from an earlier state.
+- The new store is a new file: it has a new salt, no earlier states, and the node size of the old file (4096 if the damaged header does not say).
+
 ### The API in one list
 
 - `kv.open(dir, options) -> Result[Store, Error]`, `kv.open_read_only(dir, options) -> Result[Store, Error]`, `kv.options()`.
-- `Store`: `get`, `version`, `scan`, `cursor`, `len`, `sequence`, `snapshot`; `put`, `put_if`, `delete`, `delete_if`, `write(batch)`; `sync`, `compact`, `check`, `stats`, `close`.
+- `Store`: `get`, `version`, `scan`, `cursor`, `len`, `sequence`, `snapshot`; `put`, `put_if`, `delete`, `delete_if`, `write(batch)`; `begin`, `begin_with(level)`; `sync`, `compact`, `check`, `stats`, `close`.
 - `Snapshot`: `get`, `version`, `scan`, `cursor`, `len`, `sequence`. `Cursor`: `next`.
 - `Batch` (`kv.batch()`): `put`, `put_if`, `delete`, `delete_if`, `check`, `len`.
+- `Txn` (`st.begin()`): `get`, `version`, `scan`, `put`, `delete`, `sequence`, `commit`, `rollback`. `Isolation`: `Serializable`, `SnapshotIsolation`. `kv.PENDING`.
+- `kv.salvage(src, dst) -> Result[Salvage, Error]`. `Salvage`: `sequence`, `expected`, `entries`, `older`, `lost` (a list of `Lost`: `lo`, `bounded`, `hi`, `sequence`, `entries`), `damaged`, `read_errors`, `tail_bytes`, `header_repaired`, `history_verified`, `unordered`; `complete()`.
 - `Query`: `kv.all()`, `kv.range(lo, hi)`, `kv.from(lo)`, `kv.prefix(p)`; `.reversed()`, `.limit(n)`, `.after(key)`, `.before(key)`.
 - `Expect`: `Any`, `Absent`, `Exists`, `Version(v)`. `Sync`: `Always`, `Every(ms)`, `Never`.
 - `Error`: `Io(msg)`, `Corrupt(msg)`, `Conflict(index, version)`, `Invalid(msg)`, `Locked`, `Closed`, `Failed`. It implements `Show`.
 - `kv.keys`: `pair`, `partition`, `split`.
 
-Every operation returns a `Result`. Reads need the capability `io`; writes, `open` and `close` need `fs`, `io` and `clock`. The library starts no thread and no task.
+Every operation returns a `Result`. Reads need the capability `io`; writes, `open`, `close`, a transaction's `commit` and `salvage` need `fs`, `io` and `clock`. The library starts no thread and no task.
 
 ## What is guaranteed
 
@@ -238,6 +355,7 @@ Every operation returns a `Result`. Reads need the capability `io`; writes, `ope
 - **Durability with `Every(ms)` and `Never`.** A write that returned `Ok` survives a crash of the process (the bytes are in the operating system's cache). A crash of the machine or a power loss can lose the writes since the last fsync. It loses whole writes from the end only.
 - **Consistent reads.** Every read works on the state after one write. A snapshot and a cursor stay on their state.
 - **Conditions.** The conditions of a write are evaluated and the write applied with no other write in between.
+- **Transactions.** A transaction's commit is one write: all of its puts and deletes or none, for readers and after a crash. A `Serializable` transaction commits only if nothing it read has changed, a `SnapshotIsolation` transaction only if nothing it writes has; "Transactions" above says what each level prevents and allows.
 - **One writer, or readers.** A second `open` of the same directory, in this process or in another, fails with `Locked` (an advisory `flock` on the `LOCK` file) while the first is open. `open_read_only` shares the directory with other read-only opens and excludes, and is excluded by, `open`.
 - **I/O errors.** No failure of a read, write, fsync, truncate or rename makes the store report a write as done that is not, show part of a batch, or lose a write it reported durable. The table under "When the operating system fails" says what each does.
 - **Detected damage.** Every record has a checksum that depends on its offset in the file. A read that meets a damaged record fails with `Corrupt`; it does not return wrong data. `check()` reads and verifies the whole current tree.
@@ -245,10 +363,10 @@ Every operation returns a `Result`. Reads need the capability `io`; writes, `ope
 ## What is not guaranteed and not provided
 
 - **No writing from several processes.** One process opens a store for writing, and then no other process can open it, read-only included. Several processes can read it (`open_read_only`) only while none writes: there is no reader beside a live writer.
-- **No repair of damaged data.** Damage in data that was synced before (bit rot, a bad sector) is detected, not repaired. If it is in the last write, `open` goes back to the write before it. If it is in an older record that the current tree still uses, `open` succeeds and reads of the affected keys fail with `Corrupt`. There is no salvage tool. Backups are the answer; a copy of the `data` file taken while no write is running is a complete backup.
+- **No repair of damaged data.** Damage in data that was synced before (bit rot, a bad sector) is detected, not repaired. What `open` does with it depends on where it is. `open` checks every record of the last write and of all writes since the last fsync that the last write knows of, and goes back to the write before the first damaged one. With `Always` that span is the last write or the last few; with `Every(ms)` and `Never` it reaches back to the last `sync()`, `close()`, compaction or due fsync, which can be most of the file. So with `Never`, one damaged record can make `open` go back many writes without an error (in `tests/salvage_test.ei`: one changed bit in a leaf, and `open` is at sequence 149 of 157), and an `open` for writing then cuts the file there. Damage in a record before that span, which the current tree still uses, is not seen by `open`: reads of the affected keys fail with `Corrupt`. `kv.salvage` recovers what can be verified into a new store and says what was lost ("Salvage" above); run it before `open` when a file may be damaged. It cannot recover what is gone, and nothing if the header's salt is gone. Backups are the answer; a copy of the `data` file taken while no write is running is a complete backup.
 - **No protection against forged files.** The checksum (XXH64 with a random salt per file) is for accidents. Someone who can write the file can change its contents. Values chosen by an untrusted party cannot make recovery accept a write that never happened unless that party also knows the file's salt, which is in the file's header.
-- **No interactive write transactions**, no locks on keys, no multi-version reads other than snapshots. Use snapshots and conditions as shown above.
-- **No background work.** Each write is one `write` call. With `Always`, writers that are waiting for an fsync share the next one (see Concurrency), but the store never delays a write to collect others, so a single writer pays one fsync per write. With `Every(ms)` no timer runs: the writes after the last fsync stay unsynced until the next write that is due, `sync()` or `close()`.
+- **No locks on keys, no waiting transactions**, no multi-version reads other than snapshots. Transactions are optimistic: one that loses a conflict has done its work for nothing and must be repeated by the caller, there is no automatic retry, and nothing makes a long transaction win against many short ones that write what it reads. `SnapshotIsolation` allows write skew. A transaction lives in one process's memory: it does not survive a `close`, and there are no transactions across stores.
+- **No background work.** Each write is one `write` call. With `Always`, writers that are waiting for an fsync share the next one (see Concurrency), but the store never delays a write to collect others, so a single writer pays one fsync per write. With `Every(ms)` no timer runs: the writes after the last fsync stay unsynced until the next write that is due, `sync()` or `close()`. A program that needs the bound without a following write calls `sync()` from a timer of its own.
 - **Write failures can stop the store.** After a failed fsync, or a failed write that could not be taken back, the store returns `Failed` for every later write, `sync`, `compact` and `close` until it is opened again, because the state of the file on disk is unknown. Reads keep working. There is no retry and no way to clear the state other than `close` and `open`. The faults are injected below the store's file operations, not by the operating system: what a particular kernel, file system or disk does after an error is outside the tests.
 - **Space.** The file only grows between compactions: every write appends new copies of the tree nodes it changes (one leaf and the branches above it, about `node_bytes` each). Compaction rewrites the live data into a new file and needs that much free disk space. It runs inside a write (or `compact()`), and writers wait for it; its time grows with the size of the store. A snapshot or cursor taken before a compaction keeps the old file's disk space until it is dropped.
 - **Keys with long common prefixes are not compressed**, values are not compressed, and there are no secondary indexes, no TTL, no column families, no merge operators.
@@ -288,6 +406,7 @@ Two rules follow from what fsync means on Linux: after a failed fsync the kernel
 | Key | 0 to 4096 bytes (`kv.MAX_KEY`); the empty key is a key |
 | Value | 0 to 4 MiB (`kv.MAX_VALUE`) |
 | Batch | 1024 operations (`kv.MAX_BATCH_OPS`), 16 MiB of keys and values (`kv.MAX_BATCH_BYTES`), each key once |
+| Transaction | writes: 1024 keys and 16 MiB, as a batch; reads remembered by a `Serializable` one: 65536 keys and scans (`kv.MAX_TXN_READS`) |
 | Versions | 64-bit, one per write |
 | File size | 64-bit offsets; in practice bounded by the time a compaction takes |
 
@@ -296,11 +415,13 @@ Two rules follow from what fsync means on Linux: after a failed fsync the kernel
 - the node cache: about `cache_bytes / node_bytes` nodes (a node is at most about `node_bytes` plus one entry; with very long keys a node holds few entries and can be several times `node_bytes`);
 - per read: the nodes on one path from the root to a leaf, and the result (for `scan`, all selected entries; for a cursor, 64 entries);
 - per write: the batch, the decoded nodes it changes, and their encoded bytes (a few times the batch's size plus `node_bytes` per changed node);
-- during compaction: a write buffer of 1 MiB, one node per tree level and one value.
+- during compaction: a write buffer of 1 MiB, one node per tree level and one value;
+- per open transaction: its snapshot, the keys and values it wrote, and for `Serializable` the keys it read and the query of each scan;
+- during `salvage`: what a compaction holds for the new file, and of the damaged one a window of 64 KiB, one record, the nodes on one path of each tree it reads and the list of lost ranges.
 
 ## The file format
 
-A store directory holds `data` (everything), `LOCK` (an empty file for `flock`), and during a compaction `data.tmp`. The format is that of 0.10.0: both versions read and write each other's files.
+A store directory holds `data` (everything), `LOCK` (an empty file for `flock`), and during a compaction `data.tmp`. The format is that of 0.10.0: 0.10.0, 0.10.1 and 0.10.2 read and write each other's files (a transaction's commit is an ordinary write, and `salvage` writes an ordinary file).
 
 `data` is append-only. All integers are little-endian.
 
@@ -338,7 +459,9 @@ One writer at a time: writes, `sync`, `compact` and `close` take a lock (`std/sy
 
  Readers take no lock on the data: a read copies the current root pointer (a short `Mutex` section) and works on records that are never changed. The node cache is divided into small parts with a `Mutex` each. A reader is never blocked by a write or a compaction. The file descriptor of a compacted-away file stays open as long as a snapshot uses it.
 
-`Store`, `Snapshot` and `Batch` values can be captured by spawned tasks and threads. `tests/concurrent_test.ei` runs writers and readers on tasks and on dedicated threads; `tests/group_commit_test.ei` runs writers on threads with `Always`, with slow, failing and interrupted fsyncs.
+**Transactions** add no lock. Reads of a transaction work on its snapshot like any read; its commit is one write, which checks the transaction's reads and applies its writes while it holds the writer's lock, and with `Always` waits for its fsync like any write. Transactions on different tasks never wait for each other except in that lock.
+
+`Store`, `Snapshot` and `Batch` values can be captured by spawned tasks and threads; a `Txn` is used by one task at a time. `tests/concurrent_test.ei` runs writers and readers on tasks and on dedicated threads; `tests/group_commit_test.ei` runs writers on threads with `Always`, with slow, failing and interrupted fsyncs; `tests/txn_concurrent_test.ei` runs transactions of both levels on tasks and threads.
 
 ## Benchmark
 
@@ -401,14 +524,20 @@ The tests:
 | `tests/fault_model_test.ei` | 1600 episodes of the model test's workloads on the fault layer: a fault of a random kind at a random operation, or a halt of all I/O, then a power loss that keeps a random part of the unsynced changes, then `open` and a comparison with the model: every write acknowledged as durable is there, the content is the state after some whole write, `check()` passes and the store takes writes. |
 | `tests/read_only_test.ei` | `open_read_only`: reads, refused writes, the shared lock against `open` in one process and from a second process (the test starts itself again), a crashed file and a leftover `data.tmp` read without one write, truncate, sync, rename or remove (counted by the fault layer), a directory without write permission, read faults. |
 | `tests/group_commit_test.ei` | 16 threads writing with `Always` and a slow fsync: fewer fsyncs than half the writes, and a watcher that checks that every state a reader sees is already on the simulated disk; one writer still does one fsync per write; conditions and automatic compaction under group commit; `sync`, `compact` and `close` from another thread; 60 runs with a halt, a failed fsync or another fault at a random operation followed by a power loss, where every acknowledged write must be found. Run again under ThreadSanitizer when the C compiler has it. |
-| `tests/readme_test.ei` | The examples of this README. |
+| `tests/txn_test.ei` | Transactions, one case at a time, results printed: reads of the transaction's own writes in every kind of scan, commit, rollback, a transaction without writes; for both isolation levels a dirty read, a repeated read, a lost update, a write skew and a phantom (also with a limited scan), with two transactions interleaved by the test; what a `Conflict` names; blind writes; the limits; a read-only and a closed store; a transaction across a compaction and with `Always`. |
+| `tests/txn_model_test.ei` | 4 deterministic pseudo-random runs in which several transactions of both levels are open at once and interleaved with plain writes, compactions and reopens: every read of a transaction is compared with a model of its snapshot plus its writes, and every commit's result (`Ok` or `Conflict`, and the index) with what the level's rule says for the writes that committed meanwhile; the store is compared with the model after every commit. |
+| `tests/txn_fault_test.ei` | Transactions on the fault layer: each kind of failure of a commit's write and fsync and of a transaction's reads, with what the caller gets and what a reopen finds (all of the transaction or none of it); then the fault model test's episodes with the writes made through transactions: random faults, halts and power losses, and after each a reopen that must hold every acknowledged commit and the state after some whole write. |
+| `tests/txn_concurrent_test.ei` | Transactions on tasks and dedicated threads with nothing interleaved by the test: transfers between accounts (the sum stays), workers leaving a list that must not get empty (a write skew if reads were not checked), appends after the last item of a queue (a phantom if scans were not checked), a counter under `SnapshotIsolation`; readers check the rules in snapshots meanwhile. Run again under ThreadSanitizer when the C compiler has it. |
+| `tests/salvage_test.ei` | `kv.salvage` on deliberately damaged files, each compared with a model of every state the store had: single bits in a leaf, a value, the root, a commit record and the header, zeroed ranges, cut files, damage in several places, a compacted store, the refusals and the locks; then 2640 files with random damage (bits, cuts, zeroed ranges and sectors, random bytes) of 44 stores. Every entry salvaged must have been written, the state outside the lost ranges must be the reported one and inside them the one each range names, and the new store must open, pass `check()` and take writes. Also prints what `open_read_only` makes of each damaged file. |
+| `tests/salvage_fault_test.ei` | `salvage` on the fault layer: every kind of failure of its reads of the old file and of its writes, fsyncs, rename and directory fsync of the new one (an error leaves no store behind, and a second run gives the whole result); a halt after each of its file operations followed by a power loss; then 900 episodes: a random workload with faults, an end by close, halt or power loss, on some files extra damage, then a salvage with faults of its own and a power loss after it, compared with the history. |
+| `tests/readme_test.ei`, `tests/readme_more_test.ei` | The examples of this README (the second: "Transactions" and "Salvage"). |
 | `examples/table/tests/table_test.ei` | The example program's output. |
 
 The tests keep their stores under `target/` unless `KV_TEST_DIR` names another directory. The crash and model tests open stores several thousand times; they take about 10 seconds each on a local file system and a few minutes when `target/` is on a slow network mount. `KV_TEST_DIR` is for that case.
 
 The scripts use the toolchain [`eider`](https://github.com/klxdev/eider-lang/blob/main/docs/site/tooling/eider.md) picks: `$EIDER_TOOLCHAIN` (an installed toolchain's directory, or an eider-lang checkout for unreleased work), else the installed release for `eider.toml`'s `eider = "0.10"`. Without either they stop with exit 2 and say so. The package has no dependencies beyond the toolchain's `core` and `std`.
 
-The modules: `kv.ei` (the API, the writer, recovery, compaction), `tree.ei` (the B+tree: lookups and scans on encoded nodes, the changes of one batch, the bottom-up builder, the audit of `check`), `format.ei` (bytes: checksums, header, records, nodes, the commit record), `keys.ei` (`kv.keys`), `file.ei` (the file operations the store uses, each either the operating system's or, for the tests, a simulated disk with faults and power losses; not part of the API).
+The modules: `kv.ei` (the API, the writer, recovery, compaction, transactions), `rescue.ei` (`salvage`'s reading of a damaged file; not part of the API), `tree.ei` (the B+tree: lookups and scans on encoded nodes, the changes of one batch, the bottom-up builder, the audit of `check`), `format.ei` (bytes: checksums, header, records, nodes, the commit record), `keys.ei` (`kv.keys`), `file.ei` (the file operations the store uses, each either the operating system's or, for the tests, a simulated disk with faults and power losses; not part of the API). `tests/oracle.ei` is the salvage tests' model of a store's history, and `tools/salvage.ei` the command-line program.
 
 ## Versions
 
