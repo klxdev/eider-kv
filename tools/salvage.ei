@@ -1,0 +1,67 @@
+// salvage: copies what can still be verified of a damaged store into a new one and says
+// what was lost (`kv.salvage`; README.md, "Salvage").
+//
+//   eider eiderc build tools/salvage.ei -o target/salvage && target/salvage <damaged dir> <new dir>
+//
+// The damaged store is only read. The new directory is created when it is missing and
+// must not hold a store. Exit status: 0 when the newest state of the store was recovered
+// whole, 1 when ranges of keys were lost (they are listed), 2 when nothing was written.
+// Run it before `kv.open` is tried on a store that may be damaged: an `open` for writing
+// cuts the file back to the last state it accepts.
+
+import std.env
+import kv
+
+/// A key for a person: its printable bytes as they are, the others as \xNN.
+fn shown(k: List[u8]) -> String {
+    let hex = "0123456789abcdef".bytes()
+    let mut b: List[u8] = List.new()
+    for c in k {
+        if c >= 32 && c < 127 && c != 92 && c != 34 {
+            b.push(c)
+        } else {
+            b.push(92)
+            b.push(120)
+            b.push(hex[(c >> 4) as usize])
+            b.push(hex[(c & 15) as usize])
+        }
+    }
+    String.from_bytes(b).unwrap()
+}
+
+fn main() uses fs, io, clock {
+    let args = env.args()
+    if args.len() != 3 {
+        print("usage: salvage <damaged store's directory> <new directory>")
+        env.exit(2)
+    }
+    match kv.salvage(args[1], args[2]) {
+        Err(e) => {
+            print("nothing was written: {e}")
+            env.exit(2)
+        }
+        Ok(r) => {
+            print("salvaged the state of sequence {r.sequence}: {r.entries} entries in the new store, {r.expected} in that state")
+            if r.tail_bytes > 0 { print("{r.tail_bytes} bytes at the end of the file belong to no complete write (an interrupted write, or damage in the last writes)") }
+            if r.header_repaired { print("the header was damaged; the file's salt was recovered from it") }
+            if r.damaged > 0 || r.read_errors > 0 { print("{r.damaged} damaged records, {r.read_errors} reads refused by the operating system") }
+            if !r.history_verified { print("the last writes before the salvaged one could not be tied to it (see the README: after a power loss this state may be one that never was acknowledged)") }
+            if r.unordered > 0 { print("{r.unordered} entries left out: their keys were out of order") }
+            if r.complete() {
+                print("complete: nothing of that state was lost")
+                return
+            }
+            print("{r.lost.len()} ranges of keys could not be read; {r.older} entries in them are from earlier states:")
+            for l in r.lost {
+                let lo = shown(l.lo)
+                let hi = if l.bounded { shown(l.hi) } else { String.from("(the end)") }
+                if l.sequence == 0 {
+                    print("  from \"{lo}\" up to \"{hi}\": lost, the file has no earlier state of it")
+                } else {
+                    print("  from \"{lo}\" up to \"{hi}\": {l.entries} entries as of sequence {l.sequence}")
+                }
+            }
+            env.exit(1)
+        }
+    }
+}

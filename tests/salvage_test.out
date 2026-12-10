@@ -1,0 +1,110 @@
+the store: 157 writes, 55 entries in 19 leaves under 4 branches, 25 value records, a file of 195375 bytes
+1. the file as it is
+  open_read_only: Ok, at sequence 157 of 157; check(): Ok; a scan of everything: Ok
+  salvage: the state with sequence 157 (55 entries); 55 entries written, 0 of them from earlier states; 0 damaged records met; 0 bytes after the state's end
+  against the history: nothing wrong; the last state had 55 entries
+  the new store opens, check Ok, the sequence and the number of entries of the report
+2. one bit changed in a leaf of the current tree
+  open_read_only: Ok, at sequence 149 of 157; check(): Ok; a scan of everything: Ok
+  salvage: the state with sequence 157 (55 entries); 55 entries written, 2 of them from earlier states; 1 damaged records met; 0 bytes after the state's end
+    lost [k00043, k00045): 2 entries, as of sequence 149
+  against the history: nothing wrong; the last state had 55 entries
+  the new store opens, check Ok, the sequence and the number of entries of the report
+3. one bit changed in a value record of the current tree
+  open_read_only: Ok, at sequence 124 of 157; check(): Ok; a scan of everything: Ok
+  salvage: the state with sequence 157 (55 entries); 55 entries written, 1 of them from earlier states; 1 damaged records met; 0 bytes after the state's end
+    lost [only k00051]: 1 entries, as of sequence 124
+  against the history: nothing wrong; the last state had 55 entries
+  the new store opens, check Ok, the sequence and the number of entries of the report
+4. one bit changed in the root of the current tree
+  open_read_only: Ok, at sequence 156 of 157; check(): Ok; a scan of everything: Ok
+  salvage: the state with sequence 157 (55 entries); 55 entries written, 55 of them from earlier states; 1 damaged records met; 0 bytes after the state's end
+    lost [the first key, the end): 55 entries, as of sequence 156
+  against the history: nothing wrong; the last state had 55 entries
+  the new store opens, check Ok, the sequence and the number of entries of the report
+5. 512 bytes zeroed in the middle of the file
+  open_read_only: Ok, at sequence 87 of 157; check(): Ok; a scan of everything: Ok
+  salvage: the state with sequence 157 (55 entries); 55 entries written, 0 of them from earlier states; 0 damaged records met; 0 bytes after the state's end, history not verified
+  against the history: nothing wrong; the last state had 55 entries
+  the new store opens, check Ok, the sequence and the number of entries of the report
+6. the last 100 bytes cut off
+  open_read_only: Ok, at sequence 156 of 157; check(): Ok; a scan of everything: Ok
+  salvage: the state with sequence 156 (55 entries); 55 entries written, 0 of them from earlier states; 0 damaged records met; 592 bytes after the state's end
+  against the history: nothing wrong; the last state had 55 entries
+  the new store opens, check Ok, the sequence and the number of entries of the report
+7. the file cut in half
+  open_read_only: Ok, at sequence 87 of 157; check(): Ok; a scan of everything: Ok
+  salvage: the state with sequence 87 (63 entries); 63 entries written, 0 of them from earlier states; 0 damaged records met; 738 bytes after the state's end
+  against the history: nothing wrong; the last state had 55 entries
+  the new store opens, check Ok, the sequence and the number of entries of the report
+8. one bit changed in the last commit record
+  open_read_only: Ok, at sequence 156 of 157; check(): Ok; a scan of everything: Ok
+  salvage: the state with sequence 156 (55 entries); 55 entries written, 0 of them from earlier states; 0 damaged records met; 692 bytes after the state's end
+  against the history: nothing wrong; the last state had 55 entries
+  the new store opens, check Ok, the sequence and the number of entries of the report
+9. a leaf zeroed, 2048 bytes zeroed near the end, a bit changed in the first leaf
+  open_read_only: Ok, at sequence 149 of 157; check(): Ok; a scan of everything: Ok
+  salvage: the state with sequence 157 (55 entries); 56 entries written, 23 of them from earlier states; 4 damaged records met; 0 bytes after the state's end, history not verified
+    lost [the first key, k00023): 13 entries, as of sequence 151
+    lost [k00023, k00027): 4 entries, as of sequence 151
+    lost [k00043, k00045): 2 entries, as of sequence 149
+    lost [k00070xxxxxxxxxx, k00074): 4 entries, as of sequence 151
+  against the history: nothing wrong; the last state had 55 entries
+  the new store opens, check Ok, the sequence and the number of entries of the report
+10. one bit changed in the header's checksum
+  open_read_only: kv: the file is damaged: the header's checksum does not match
+  salvage: the state with sequence 157 (55 entries); 55 entries written, 0 of them from earlier states; 0 damaged records met; 0 bytes after the state's end, the header's salt was recovered
+  against the history: nothing wrong; the last state had 55 entries
+  the new store opens, check Ok, the sequence and the number of entries of the report
+11. one bit changed in the header's salt
+  open_read_only: kv: the file is damaged: the header's checksum does not match
+  salvage: the state with sequence 157 (55 entries); 55 entries written, 0 of them from earlier states; 0 damaged records met; 0 bytes after the state's end, the header's salt was recovered
+  against the history: nothing wrong; the last state had 55 entries
+  the new store opens, check Ok, the sequence and the number of entries of the report
+12. the header's salt zeroed
+  open_read_only: kv: the file is damaged: the header's checksum does not match
+  salvage: kv: the file is damaged: the header is damaged and no commit record holds with the salt it has, or with one bit of it changed: no record can be checked; the destination holds a store: false
+13. the first 512 bytes zeroed
+  open_read_only: kv: the file is damaged: the file does not start with the store's magic bytes
+  salvage: kv: the file is damaged: the header is damaged and no commit record holds with the salt it has, or with one bit of it changed: no record can be checked; the destination holds a store: false
+14. a file that is only a header
+  open_read_only: Ok, at sequence 0 of 0; check(): Ok; a scan of everything: Ok
+  salvage: the state with sequence 0 (0 entries); 0 entries written, 0 of them from earlier states; 0 damaged records met; 0 bytes after the state's end
+  against the history: nothing wrong; the last state had 0 entries
+  the new store opens, check Ok, the sequence and the number of entries of the report
+15. a store that was compacted ten writes ago: one bit changed in a leaf the compaction wrote
+  open_read_only: Ok, at sequence 147 of 156; check(): Ok; a scan of everything: Ok
+  salvage: the state with sequence 156 (47 entries); 48 entries written, 6 of them from earlier states; 1 damaged records met; 0 bytes after the state's end
+    lost [k00011, k00018): 6 entries, as of sequence 147
+  against the history: nothing wrong; the last state had 47 entries
+  the new store opens, check Ok, the sequence and the number of entries of the report
+16. refusals, and a directory without its LOCK file
+  a source directory that does not exist: Err, kv: no store: the directory does not exist; the destination was made: false
+  a source directory without a data file: Err, kv: no store: the directory has no data file
+  the source is open for writing: Err, kv: the store is open elsewhere (its LOCK file is held)
+  the source is open read-only: Ok
+  the destination holds a store already: Err, kv: the destination already holds a store
+  the destination is the source: Err, kv: the store is open elsewhere (its LOCK file is held)
+  the source has no LOCK file, the destination is an empty directory: Ok, 23 entries; a LOCK file was made in the source: false
+  the destination is open as a store: Err, kv: the store is open elsewhere (its LOCK file is held)
+  the new store takes a write (sequence 26, then 27), a compaction and a reopen: 24 entries, check Ok
+storm-small-nodes: 720 damaged files of 12 stores: 121 with bits changed, 106 cut off, 132 with a range zeroed, 118 with random bytes, 115 with bits and a range, 128 with whole sectors zeroed
+  salvaged whole: 509 (in 394 the damage missed everything in use); with lost ranges: 210; refused, the header being damaged: 1; the salt recovered from a damaged header: 0
+  the salvaged state was an earlier one than the last (damage at the end of the file): 116; history not verified: 462
+  lost ranges: 312, filled with 659 entries from earlier states, 3 of them with no earlier state; entries of the last states that are not in the new stores as they were: 6353
+  wrong: 0
+storm-default-nodes: 480 damaged files of 8 stores: 70 with bits changed, 63 cut off, 76 with a range zeroed, 93 with random bytes, 78 with bits and a range, 100 with whole sectors zeroed
+  salvaged whole: 431 (in 365 the damage missed everything in use); with lost ranges: 49; refused, the header being damaged: 0; the salt recovered from a damaged header: 0
+  the salvaged state was an earlier one than the last (damage at the end of the file): 66; history not verified: 132
+  lost ranges: 51, filled with 721 entries from earlier states, 0 of them with no earlier state; entries of the last states that are not in the new stores as they were: 4787
+  wrong: 0
+storm-compacted: 720 damaged files of 12 stores: 134 with bits changed, 123 cut off, 106 with a range zeroed, 121 with random bytes, 104 with bits and a range, 132 with whole sectors zeroed
+  salvaged whole: 337 (in 234 the damage missed everything in use); with lost ranges: 381; refused, the header being damaged: 2; the salt recovered from a damaged header: 0
+  the salvaged state was an earlier one than the last (damage at the end of the file): 142; history not verified: 291
+  lost ranges: 683, filled with 1263 entries from earlier states, 339 of them with no earlier state; entries of the last states that are not in the new stores as they were: 6120
+  wrong: 0
+storm-few-keys: 720 damaged files of 12 stores: 110 with bits changed, 99 cut off, 131 with a range zeroed, 131 with random bytes, 129 with bits and a range, 120 with whole sectors zeroed
+  salvaged whole: 686 (in 576 the damage missed everything in use); with lost ranges: 32; refused, the header being damaged: 2; the salt recovered from a damaged header: 0
+  the salvaged state was an earlier one than the last (damage at the end of the file): 112; history not verified: 414
+  lost ranges: 34, filled with 60 entries from earlier states, 2 of them with no earlier state; entries of the last states that are not in the new stores as they were: 828
+  wrong: 0

@@ -1,0 +1,267 @@
+//! Helpers of the salvage tests: the history of a store (every state it went through, by
+//! sequence), the judgement of a salvage result against it, and a store file as bytes
+//! (its records, the ones the current tree uses, and ways to damage it).
+
+import std.bytes
+import std.fs
+import kv
+import kv.format as f
+import kv.tests.util as util
+
+/// A state that a write which failed would have led to, at the sequence it would have had.
+pub type Attempt = { seq: u64, m: util.Model }
+
+/// `states[i]` is the store after the write with sequence `i` (`states[0]` is empty).
+/// `attempts` are the writes that returned an error and may have reached the file.
+pub type History = { states: List[util.Model], attempts: List[Attempt] }
+
+pub fn history() -> History { History(List[util.model()], List.new()) }
+
+impl History {
+    fn last(self) -> u64 { (self.states.len() - 1) as u64 }
+
+    /// The states the store may have had at sequence `seq`.
+    fn at(self, seq: u64) -> List[util.Model] {
+        let mut out: List[util.Model] = List.new()
+        if (seq as usize) < self.states.len() { out.push(self.states[seq as usize]) }
+        for a in self.attempts {
+            if a.seq == seq { out.push(a.m) }
+        }
+        out
+    }
+}
+
+fn inside(l: kv.Lost, k: List[u8]) -> bool {
+    bytes.compare(k, l.lo) >= 0 && (!l.bounded || bytes.compare(k, l.hi) < 0)
+}
+
+fn in_any(lost: List[kv.Lost], k: List[u8]) -> bool {
+    for l in lost {
+        if inside(l, k) { return true }
+    }
+    false
+}
+
+/// What a salvage result gets wrong (an empty List: nothing).
+/// - every entry was written: a state at the sequence of its version holds it;
+/// - the counts of the report agree with the entries;
+/// - the lost ranges are in key order and apart;
+/// - with `exact`: outside the lost ranges the entries are those of a state at the
+///   report's sequence, and inside each lost range those of a state at the range's
+///   sequence (which is not above the report's).
+pub fn judge(h: History, rep: kv.Salvage, got: List[kv.Entry], exact: bool) -> List[str] {
+    let mut wrong: List[str] = List.new()
+    for e in got {
+        let mut written = false
+        for m in h.at(e.version) {
+            if m.get(e.key) == Some(kv.Item(e.value, e.version)) { written = true }
+        }
+        if !written {
+            wrong.push("an entry that was never written")
+            break
+        }
+    }
+    if rep.entries != (got.len() as u64) { wrong.push("the report's number of entries") }
+    let mut older: u64 = 0
+    for i in 0..rep.lost.len() {
+        let l = rep.lost[i]
+        older += l.entries
+        if l.bounded && bytes.compare(l.lo, l.hi) >= 0 { wrong.push("an empty lost range") }
+        if i + 1 < rep.lost.len() {
+            if !l.bounded || bytes.compare(l.hi, rep.lost[i + 1].lo) > 0 { wrong.push("lost ranges that overlap or are out of order") }
+        }
+        if l.sequence > rep.sequence { wrong.push("a lost range from a state after the salvaged one") }
+        let mut n: u64 = 0
+        for e in got {
+            if inside(l, e.key) { n += 1 }
+        }
+        if n != l.entries { wrong.push("a lost range's number of entries") }
+    }
+    if older != rep.older { wrong.push("the report's number of older entries") }
+    if rep.unordered != 0 { wrong.push("entries out of order") }
+    if !exact { return wrong }
+    // outside the lost ranges: a state at the report's sequence
+    let mut outside: List[kv.Entry] = List.new()
+    for e in got {
+        if !in_any(rep.lost, e.key) { outside.push(e) }
+    }
+    let mut found = false
+    for m in h.at(rep.sequence) {
+        let mut want: List[kv.Entry] = List.new()
+        for e in m.items {
+            if !in_any(rep.lost, e.key) { want.push(e) }
+        }
+        if want == outside { found = true }
+    }
+    if !found { wrong.push("outside the lost ranges the entries are not those of the salvaged state") }
+    for l in rep.lost {
+        let mut have: List[kv.Entry] = List.new()
+        for e in got {
+            if inside(l, e.key) { have.push(e) }
+        }
+        let mut ok = false
+        for m in h.at(l.sequence) {
+            let mut want: List[kv.Entry] = List.new()
+            for e in m.items {
+                if inside(l, e.key) { want.push(e) }
+            }
+            if want == have { ok = true }
+        }
+        if !ok { wrong.push("a lost range does not hold the state its sequence names") }
+    }
+    wrong
+}
+
+// ---- workloads
+
+fn pick_key(inout r: util.Rng, space: u64) -> List[u8] {
+    let n = r.below(space)
+    let mut k = util.key(n, 5)
+    if n % 7 == 0 { for i in 0..(n % 60) { k.push(120) } }
+    k
+}
+
+fn pick_value(inout r: util.Rng) -> List[u8] {
+    let c = r.below(100)
+    if c < 5 { return List.new() }
+    if c < 70 { return r.bytes(r.below(40) as usize) }
+    if c < 96 { return r.bytes(40 + (r.below(400) as usize)) }
+    r.bytes(1000 + (r.below(3000) as usize))
+}
+
+/// A batch of puts and deletes on the state `m`: the batch and the state it leads to
+/// (the same state when it changes nothing).
+pub type Plan = { b: kv.Batch, next: util.Model, changes: u64 }
+
+pub fn plan(inout r: util.Rng, m: util.Model, seq: u64, space: u64) -> Plan {
+    let mut b = kv.batch()
+    let mut next = m.copy()
+    let mut changes: u64 = 0
+    let n = 1 + r.below(5)
+    let mut used: List[List[u8]] = List.new()
+    for i in 0..n {
+        let k = pick_key(inout r, space)
+        if used.contains(k) { continue }
+        used.push(k)
+        if r.below(100) < 72 {
+            let v = pick_value(inout r)
+            b.put(k, v)
+            next.put(k, v, seq + 1)
+            changes += 1
+        } else {
+            b.delete(k)
+            if next.delete(k) { changes += 1 }
+        }
+    }
+    Plan(b, next, changes)
+}
+
+/// Writes `rounds` batches to `st`, adding each new state to `h`.
+pub fn work(st: kv.Store, inout h: History, inout r: util.Rng, rounds: u64, space: u64) uses io, fs, clock {
+    for i in 0..rounds {
+        let seq = h.last()
+        let p = plan(inout r, h.states[seq as usize], seq, space)
+        let ver = st.write(p.b).unwrap()
+        if p.changes > 0 {
+            if ver != seq + 1 { panic("oracle.work: a write did not take the next sequence") }
+            h.states.push(p.next)
+        }
+    }
+}
+
+// ---- a store file as bytes
+
+pub type Rec = { off: u64, kind: u8, len: u64 }
+
+/// The records of an undamaged file, in file order (commit records included, with their
+/// end mark).
+pub fn records(img: List[u8]) -> List[Rec] {
+    let mut out: List[Rec] = List.new()
+    let mut pos: usize = 64
+    while pos + 13 <= img.len() {
+        let kind = img[pos]
+        let total = if kind == f.COMMIT { f.COMMIT_LEN } else { f.get32(img, pos + 1) + 13 }
+        out.push(Rec(pos as u64, kind, total))
+        pos += total as usize
+    }
+    out
+}
+
+/// The last commit record of an undamaged file and its offset (0: none).
+pub fn last_commit(img: List[u8]) -> (u64, f.Commit) {
+    let mut at: u64 = 0
+    for r in records(img) {
+        if r.kind == f.COMMIT { at = r.off }
+    }
+    if at == 0 { return (0, f.Commit(0, f.none(), 0, 0, 64, 0, 64)) }
+    (at, f.decode_commit(img.slice(at as usize, (at + f.COMMIT_LEN) as usize)).unwrap())
+}
+
+/// The records a tree uses: its branches, its leaves and its value records.
+pub type Live = { branches: List[f.Ptr], leaves: List[f.Ptr], values: List[f.Ptr] }
+
+fn gather(img: List[u8], p: f.Ptr, inout l: Live) {
+    if p.off == 0 { return }
+    let rec = img.slice(p.off as usize, (p.off as usize) + (p.len as usize))
+    let node = f.decode(rec)
+    if node.leaf {
+        l.leaves.push(p)
+        for v in node.vals {
+            match v {
+                f.Stored(vp) => l.values.push(vp)
+                _ => {}
+            }
+        }
+        return
+    }
+    l.branches.push(p)
+    for k in node.kids { gather(img, k, inout l) }
+}
+
+pub fn live(img: List[u8], root: f.Ptr) -> Live {
+    let mut l = Live(List.new(), List.new(), List.new())
+    gather(img, root, inout l)
+    l
+}
+
+/// Whether the bytes `[from, to)` touch the header, the last commit record or a record
+/// of the current tree.
+pub fn touches_live(img: List[u8], from: u64, to: u64) -> bool {
+    if from < 64 { return true }
+    let (at, c) = last_commit(img)
+    if at == 0 { return false }
+    if from < at + f.COMMIT_LEN && to > at { return true }
+    let l = live(img, c.root)
+    for p in l.branches {
+        if from < p.off + (p.len as u64) && to > p.off { return true }
+    }
+    for p in l.leaves {
+        if from < p.off + (p.len as u64) && to > p.off { return true }
+    }
+    for p in l.values {
+        if from < p.off + (p.len as u64) && to > p.off { return true }
+    }
+    false
+}
+
+pub fn flip(inout img: List[u8], at: u64, bit: u64) {
+    let i = at as usize
+    img[i] = img[i] ^ ((1 << bit) as u8)
+}
+
+pub fn zero(inout img: List[u8], from: u64, to: u64) {
+    let mut i = from as usize
+    while i < (to as usize) && i < img.len() {
+        img[i] = 0
+        i += 1
+    }
+}
+
+/// A copy of the store directory `from` in the new directory `to`: `data` with the bytes
+/// `img`, and a `LOCK` file.
+pub fn plant(to: List[u8], img: List[u8]) uses fs {
+    let gone = fs.remove_all(to)
+    fs.mkdir_all(to).unwrap()
+    fs.write(fs.join(to, "data".bytes()), img).unwrap()
+    fs.write(fs.join(to, "LOCK".bytes()), List.new()).unwrap()
+}

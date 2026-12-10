@@ -20,6 +20,8 @@
 //!   `Conflict` when a write that committed meanwhile changed what it depends on
 //!   (`Isolation`: everything it read, or only what it writes).
 //! - Upkeep: `sync`, `compact`, `check`, `stats`.
+//! - `salvage(src, dst)` copies what can still be verified of a damaged store into a new
+//!   one and reports what was lost.
 //!
 //! Concurrency: any number of readers, one writer at a time (others wait). A reader never
 //! waits for a writer: it works on the root that was current when it started.
@@ -35,6 +37,7 @@ import std.sync
 import std.time
 import kv.file as vfs
 import kv.format as f
+import kv.rescue
 import kv.tree
 
 /// The longest key, in bytes. Keys may be empty.
@@ -1073,6 +1076,116 @@ impl Txn {
     /// Ends the transaction without writing anything. Every later call on it but
     /// `rollback` and `sequence` returns `Invalid`.
     fn rollback(inout self) { self.open = false }
+}
+
+// ---- salvage
+
+/// A range of keys that `salvage` could not read in the state it salvaged: the keys from
+/// `lo` (included) up to `hi` (excluded; no upper end when `bounded` is false). The
+/// `entries` entries the new store has in that range are the ones the range had after
+/// the write with the sequence `sequence`, an earlier state that the file still held
+/// whole for it; `sequence` 0 with no entries: the file has no earlier state of the range.
+pub type Lost = { lo: List[u8], bounded: bool, hi: List[u8], sequence: u64, entries: u64 }
+
+/// What `salvage` found and wrote.
+/// - `sequence`: the sequence of the state that was salvaged, the newest write whose
+///   commit record is whole (0: none is). The new store has this sequence.
+/// - `expected`: the number of entries that state had.
+/// - `entries`: the entries in the new store. `older`: how many of them are from earlier
+///   states (they are in the ranges of `lost`).
+/// - `lost`: the ranges of keys for which that state could not be read, in key order.
+///   Outside these ranges the new store holds exactly that state.
+/// - `damaged`: how many records that were needed did not pass their checksum, and
+///   `read_errors`: how many reads the operating system refused (each counts as damage
+///   to the 4096 bytes it was for).
+/// - `tail_bytes`: bytes of the file after the salvaged state's commit record, which no
+///   whole commit record covers (a write that a crash interrupted, or damage in the last
+///   writes).
+/// - `header_repaired`: the header's checksum did not hold and the file's salt was taken
+///   from the damaged header (as it was, or with one bit changed), because a commit
+///   record holds with it.
+/// - `history_verified`: every block between the salvaged write and the last fsync it
+///   knows of is tied to it by the commit records' sums. When false, a block in that part
+///   of the file is damaged in a way that hides which write it belonged to (README,
+///   "Salvage", says what that can mean after a power loss).
+/// - `unordered`: entries left out because their key was not above the one before
+///   (records that pass their checksums and do not form a tree; never seen).
+pub type Salvage = { sequence: u64, expected: u64, entries: u64, older: u64, lost: List[Lost], damaged: u64, read_errors: u64, tail_bytes: u64, header_repaired: bool, history_verified: bool, unordered: u64 }
+
+impl Salvage {
+    /// Whether the new store holds the whole state `sequence`: no range was lost.
+    fn complete(self) -> bool { self.lost.len() == 0 && self.unordered == 0 }
+}
+
+/// Reads the store in the directory `src`, which may be damaged, and writes every entry
+/// that can still be verified into a new store in the directory `dst`; the result says
+/// what was lost. `src` is only read (with a shared lock when it has a `LOCK` file:
+/// `Locked` while an `open` holds it). `dst` is created when it is missing and must not
+/// hold a store (`Invalid`); the new store is complete and synced when this returns `Ok`,
+/// and is not there at all when it returns an error. Entries keep their versions.
+///
+/// Every entry in the new store was written to `src` with that key, value and version:
+/// each record it is read from passes its checksum. README.md ("Salvage") has the rest:
+/// which state is salvaged, what fills a lost range, and what cannot be recovered (above
+/// all: a file whose header has lost its salt).
+pub fn salvage(src: List[u8], dst: List[u8]) -> Result[Salvage, Error] uses fs, io, clock {
+    salvage_with(src, dst, vfs.real())
+}
+
+/// `salvage` with the file operations of `io`.
+pub(pkg) fn salvage_with(src: List[u8], dst: List[u8], io: vfs.Io) -> Result[Salvage, Error] uses fs, io, clock {
+    if !fs.is_dir(src) { return Err(Io(String.from("no store: the directory does not exist"))) }
+    let path = child(src, "data")
+    if !fs.exists(path) { return Err(Io(String.from("no store: the directory has no data file"))) }
+    // nobody writes the file while it is read; a directory that has lost its LOCK file is read without
+    let lock_path = child(src, "LOCK")
+    let lf: i32 = if fs.exists(lock_path) { vfs.open(io, lock_path, fd.READ, 0)? } else { -1 }
+    let src_lock = fd.own(lf)
+    if lf >= 0 {
+        if !vfs.lock(io, lf, false)? { return Err(Locked) }
+    }
+    let n = vfs.open(io, path, fd.READ, 0)?
+    let src_file = fd.own(n)
+    let size = vfs.size(io, n)?
+    if !fs.is_dir(dst) { fs.mkdir_all(dst)? }
+    let dl = vfs.open(io, child(dst, "LOCK"), fd.READ_WRITE | fd.CREATE, 420)?
+    let dst_lock = fd.own(dl)
+    if !vfs.lock(io, dl, true)? { return Err(Locked) }
+    let out = child(dst, "data")
+    if fs.exists(out) { return Err(invalid("the destination already holds a store")) }
+    // written under another name and renamed when it is whole, as a compaction does
+    let tmp = child(dst, "data.tmp")
+    let t = vfs.open(io, tmp, fd.READ_WRITE | fd.CREATE | fd.TRUNCATE, 420)?
+    let res = match vfs.salt(io) {
+        Ok(salt) => rescue.run(io, n, size, t, salt)
+        Err(e) => Err(tree.Disk(e))
+    }
+    let closed = vfs.close(io, t)
+    let rep = match res {
+        Ok(r) => r
+        Err(e) => {
+            let gone = vfs.remove(io, tmp)
+            return Err(Error.from(e))
+        }
+    }
+    match vfs.rename(io, tmp, out) {
+        Ok(_) => {}
+        Err(e) => {
+            let gone = vfs.remove(io, tmp)
+            return Err(Io(e))
+        }
+    }
+    match vfs.sync_dir(io, dst) {
+        Ok(_) => {}
+        Err(e) => {
+            // the name may not survive a crash: an error leaves no store behind
+            let gone = vfs.remove(io, out)
+            return Err(Io(e))
+        }
+    }
+    let mut lost: List[Lost] = List.new()
+    for l in rep.lost { lost.push(Lost(l.range.lo, l.range.bounded, l.range.hi, l.sequence, l.entries)) }
+    Ok(Salvage(rep.sequence, rep.expected, rep.entries, rep.older, lost, rep.damaged, rep.read_errors, rep.tail_bytes, rep.header_repaired, rep.history_verified, rep.unordered))
 }
 
 // ---- the writer

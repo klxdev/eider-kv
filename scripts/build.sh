@@ -7,7 +7,8 @@
 # scripts/env.sh's: EIDER_TOOLCHAIN, else the one `eider` picks; EIDER_PKG_OVERRIDE, EIDER_<NAME>.
 # Writes eider.lock here and in each package under examples/ (`eider-pkg fetch`; a library
 # doesn't commit its lock), then `eiderc check`s a program importing every module (a module
-# can't be checked as a program of its own). Exit 2: no usable toolchain.
+# can't be checked as a program of its own), and each program under tools/. Exit 2: no usable
+# toolchain.
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd -P)
 . "$here/scripts/env.sh"
@@ -30,4 +31,9 @@ for f in "$here"/*.ei; do
 done
 printf '\nfn main() {}\n' >> "$probe"
 ei check "$probe" > "$here/target/check.log" 2>&1 || { echo "FAIL eiderc check (every module: $probe)"; cat "$here/target/check.log"; exit 1; }
+# the programs under tools/
+for f in "$here"/tools/*.ei; do
+  [ -f "$f" ] || continue
+  ei check "$f" > "$here/target/check.log" 2>&1 || { echo "FAIL eiderc check $f"; cat "$here/target/check.log"; exit 1; }
+done
 echo "built eider-kv $mine (Eider $theirs at $toolchain; $chosen)"

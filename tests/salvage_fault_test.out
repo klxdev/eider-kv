@@ -1,0 +1,81 @@
+1. the read of the header fails
+  salvage: kv: read: Input/output error (injected)
+  the destination holds a store: false; data.tmp is left: false
+  again without the fault: Ok; the new store is the old one: true
+  the source is unchanged: true
+2. a later read of the source fails once (it is read again, in pieces)
+  salvage: Ok; sequence 119, 57 of 57 entries, 0 from earlier states in 0 lost ranges; 0 damaged records, 0 reads refused; against the history: nothing wrong
+  the source is unchanged: true
+3. a part of the source cannot be read at all (4 reads in a row fail)
+  salvage: Ok; sequence 117, 57 of 57 entries, 0 from earlier states in 0 lost ranges; 0 damaged records, 2 reads refused; against the history: nothing wrong
+  the source is unchanged: true
+4. short reads of the source (the next 200 reads return half of what was asked)
+  salvage: Ok; sequence 119, 57 of 57 entries, 0 from earlier states in 0 lost ranges; 0 damaged records, 0 reads refused; against the history: nothing wrong
+  the source is unchanged: true
+5. a write of the new file fails
+  salvage: kv: write: Input/output error (injected)
+  the destination holds a store: false; data.tmp is left: false
+  again without the fault: Ok; the new store is the old one: true
+  the source is unchanged: true
+6. the disk of the new file fills up
+  salvage: kv: write: No space left on device (injected)
+  the destination holds a store: false; data.tmp is left: false
+  again without the fault: Ok; the new store is the old one: true
+  the source is unchanged: true
+7. the fsync of the new file fails
+  salvage: kv: sync: Input/output error (injected)
+  the destination holds a store: false; data.tmp is left: false
+  again without the fault: Ok; the new store is the old one: true
+  the source is unchanged: true
+8. the rename of the new file fails
+  salvage: kv: rename: Input/output error (injected)
+  the destination holds a store: false; data.tmp is left: false
+  again without the fault: Ok; the new store is the old one: true
+  the source is unchanged: true
+9. the fsync of the destination directory fails
+  salvage: kv: sync of the directory: Input/output error (injected)
+  the destination holds a store: false; data.tmp is left: false
+  again without the fault: Ok; the new store is the old one: true
+  the source is unchanged: true
+10. the source's files cannot be opened
+  salvage: kv: open: Input/output error (injected)
+  the destination holds a store: false; data.tmp is left: false
+  again without the fault: Ok; the new store is the old one: true
+  the source is unchanged: true
+11. the lock cannot be taken
+  salvage: kv: lock: Input/output error (injected)
+  the destination holds a store: false; data.tmp is left: false
+  again without the fault: Ok; the new store is the old one: true
+  the source is unchanged: true
+12. the new file's size cannot be read (stat of the source fails)
+  salvage: kv: stat: Input/output error (injected)
+  the destination holds a store: false; data.tmp is left: false
+  again without the fault: Ok; the new store is the old one: true
+  the source is unchanged: true
+13. the process stops during the salvage, then a power loss; and a power loss after it returned
+  a salvage of this store is 300 file operations; stopped after each of the first 40, every seventh after, and each of the last 40, with a power loss after each stop:
+  108 returned an error; the destination then held no store 108 times and the whole store 1 times; wrong: 0
+salvage-faults-always: 300 episodes; 3973 writes acknowledged, 443 failed with Io, 833 refused by a failed store
+  ends: 68 closes, 80 processes gone, 72 power losses that kept what was synced, 80 that kept random parts of the rest; 101 files then had bits changed or a range zeroed
+  salvages: 150 with a fault of their own, 31 of them failed with Io and were run again (3 had left the whole new store behind, its directory's fsync and then its removal having failed); 23 went on past reads that were refused; 5 refused, the header being damaged; 96 followed by a power loss
+  salvaged whole: 210; lost ranges: 121, filled with 50 entries from earlier states; a write that had returned an error was the salvaged state 9 times
+  history verified (the result then compared exactly): 295; not verified: 0
+  wrong: 0
+salvage-faults-never: 300 episodes; 4525 writes acknowledged, 234 failed with Io, 285 refused by a failed store
+  ends: 62 closes, 72 processes gone, 85 power losses that kept what was synced, 81 that kept random parts of the rest; 101 files then had bits changed or a range zeroed
+  salvages: 156 with a fault of their own, 32 of them failed with Io and were run again (1 had left the whole new store behind, its directory's fsync and then its removal having failed); 28 went on past reads that were refused; 11 refused, the header being damaged; 91 followed by a power loss
+  salvaged whole: 185; lost ranges: 241, filled with 313 entries from earlier states; a write that had returned an error was the salvaged state 0 times
+  history verified (the result then compared exactly): 233; not verified: 56
+  wrong: 0
+salvage-faults-always-default-nodes: 150 episodes; 2198 writes acknowledged, 128 failed with Io, 332 refused by a failed store
+  ends: 32 closes, 46 processes gone, 31 power losses that kept what was synced, 41 that kept random parts of the rest; 57 files then had bits changed or a range zeroed
+  salvages: 79 with a fault of their own, 15 of them failed with Io and were run again (1 had left the whole new store behind, its directory's fsync and then its removal having failed); 2 went on past reads that were refused; 0 refused, the header being damaged; 54 followed by a power loss
+  salvaged whole: 118; lost ranges: 37, filled with 218 entries from earlier states; a write that had returned an error was the salvaged state 4 times
+  history verified (the result then compared exactly): 150; not verified: 0
+  wrong: 0
+salvage-faults-never-few-keys: 150 episodes; 2499 writes acknowledged, 53 failed with Io, 163 refused by a failed store
+  ends: 39 closes, 37 processes gone, 36 power losses that kept what was synced, 38 that kept random parts of the rest; 50 files then had bits changed or a range zeroed
+  salvages: 75 with a fault of their own, 16 of them failed with Io and were run again (1 had left the whole new store behind, its directory's fsync and then its removal having failed); 7 went on past reads that were refused; 3 refused, the header being damaged; 50 followed by a power loss
+  salvaged whole: 113; lost ranges: 39, filled with 32 entries from earlier states; a write that had returned an error was the salvaged state 0 times
+  history verified (the result then compared exactly): 114; not verified: 33
+  wrong: 0

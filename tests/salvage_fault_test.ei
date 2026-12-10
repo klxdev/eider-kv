@@ -1,0 +1,404 @@
+//! `kv.salvage` on the fault layer (kv.file's Sim).
+//!
+//! The first part salvages one sound store while one kind of file operation fails, and
+//! prints what the caller gets and what is left in the destination: an error leaves no
+//! store there, a read of the source that fails counts as damage, the source is never
+//! written, and a destination that `salvage` returned `Ok` for survives a power loss.
+//!
+//! The second part: stores that lived through faults and power losses. An episode
+//! opens a new store on the Sim, sets a fault at a random file operation, writes batches
+//! (with a `sync()` or `compact()` now and then), and ends with a close, the process
+//! gone, or a power loss that keeps what was synced or a random part of the rest. A
+//! third of the files then get damage of the other kind as well: bits changed or a range
+//! zeroed. The file is salvaged, in half of the episodes with a fault during the salvage
+//! (after an `Io` error it is salvaged again), and the result is judged against the
+//! history (tests/oracle.ei), in which a write that returned an error counts as written
+//! (it may have reached the file):
+//!
+//! - every entry of the new store was written;
+//! - when the report says the history is verified: outside the lost ranges the new store
+//!   holds exactly a state with the report's sequence, and in each lost range a state
+//!   with the range's sequence;
+//! - without damage of the other kind (and without a read that the salvage was refused,
+//!   which counts as damage), nothing that was acknowledged as durable is lost:
+//!   the salvaged state, and the state of every lost range, is not before the last write
+//!   that was durable (after a power loss) or acknowledged (when the machine stayed up);
+//! - a power loss right after `salvage` returned leaves the new store as it was reported.
+
+import std.bytes
+import std.fs
+import kv
+import kv.file as vfs
+import kv.tests.oracle as oracle
+import kv.tests.util as util
+
+fn said[T](r: Result[T, kv.Error]) -> String {
+    match r {
+        Ok(_) => String.from("Ok")
+        Err(e) => {
+            let mut s = String.from("Err, ")
+            e.show(inout s)
+            s
+        }
+    }
+}
+
+fn opts(sync: kv.Sync, node_bytes: usize) -> kv.Options {
+    let mut o = kv.options()
+    o.sync = sync
+    o.node_bytes = node_bytes
+    o.cache_bytes = 4096
+    o.compact_min_bytes = 40000
+    o
+}
+
+fn data(dir: List[u8]) -> List[u8] { fs.join(dir, "data".bytes()) }
+
+/// The entries of the store in `dir` (opened without the Sim), or `None` when it does
+/// not open, does not pass `check()` or is not what `rep` says.
+fn content(dir: List[u8], rep: kv.Salvage) -> Option[List[kv.Entry]] uses io, fs, clock {
+    let st = match kv.open(dir, kv.options()) {
+        Ok(s) => s
+        Err(_) => { return None }
+    }
+    let got = st.scan(kv.all()).unwrap()
+    let sound = st.check().is_ok() && st.sequence().unwrap() == rep.sequence && st.len().unwrap() == rep.entries
+    let closed = st.close()
+    if sound { Some(got) } else { None }
+}
+
+fn title(id: i32) -> str {
+    if id == 1 { return "1. the read of the header fails" }
+    if id == 2 { return "2. a later read of the source fails once (it is read again, in pieces)" }
+    if id == 3 { return "3. a part of the source cannot be read at all (4 reads in a row fail)" }
+    if id == 4 { return "4. short reads of the source (the next 200 reads return half of what was asked)" }
+    if id == 5 { return "5. a write of the new file fails" }
+    if id == 6 { return "6. the disk of the new file fills up" }
+    if id == 7 { return "7. the fsync of the new file fails" }
+    if id == 8 { return "8. the rename of the new file fails" }
+    if id == 9 { return "9. the fsync of the destination directory fails" }
+    if id == 10 { return "10. the source's files cannot be opened" }
+    if id == 11 { return "11. the lock cannot be taken" }
+    if id == 12 { return "12. the new file's size cannot be read (stat of the source fails)" }
+    "?"
+}
+
+fn one_case(id: i32, src: List[u8], h: oracle.History, img: List[u8]) uses io, fs, clock {
+    print(title(id))
+    let dst = util.fresh("salvage-fault-dst")
+    let gone = fs.remove_all(dst)
+    let io = vfs.faulty()
+    if id == 1 { vfs.inject(io, vfs.READ, 0, vfs.FAIL, 1) }
+    if id == 2 { vfs.inject(io, vfs.READ, 3, vfs.FAIL, 1) }
+    if id == 3 { vfs.inject(io, vfs.READ, 3, vfs.FAIL, 4) }
+    if id == 4 { vfs.inject(io, vfs.READ, 0, vfs.SHORT, 200) }
+    if id == 5 { vfs.inject(io, vfs.WRITE, 1, vfs.FAIL, 1) }
+    if id == 6 { vfs.inject(io, vfs.WRITE, 1, vfs.NOSPACE, 1000) }
+    if id == 7 { vfs.inject(io, vfs.SYNC, 0, vfs.FAIL, 1) }
+    if id == 8 { vfs.inject(io, vfs.RENAME, 0, vfs.FAIL, 1) }
+    if id == 9 { vfs.inject(io, vfs.SYNC_DIR, 0, vfs.FAIL, 1) }
+    if id == 10 { vfs.inject(io, vfs.OPEN, 1, vfs.FAIL, 1) }
+    if id == 11 { vfs.inject(io, vfs.LOCK, 0, vfs.FAIL, 1) }
+    if id == 12 { vfs.inject(io, vfs.STAT, 0, vfs.FAIL, 1) }
+    let r = kv.salvage_with(src, dst, io)
+    let left = fs.exists(data(dst))
+    let tmp = fs.exists(fs.join(dst, "data.tmp".bytes()))
+    match r {
+        Ok(rep) => {
+            let got = content(dst, rep)
+            let verdict = match got {
+                Some(es) => if oracle.judge(h, rep, es, true).len() == 0 { "nothing wrong" } else { "WRONG" }
+                None => "THE NEW STORE IS NOT SOUND"
+            }
+            print("  salvage: Ok; sequence {rep.sequence}, {rep.entries} of {rep.expected} entries, {rep.older} from earlier states in {rep.lost.len()} lost ranges; {rep.damaged} damaged records, {rep.read_errors} reads refused; against the history: {verdict}")
+        }
+        Err(e) => {
+            print("  salvage: {e}")
+            print("  the destination holds a store: {left}; data.tmp is left: {tmp}")
+            vfs.clear(io)
+            let r2 = kv.salvage_with(src, dst, io)
+            let whole = match r2 {
+                Ok(rep) => rep.complete() && content(dst, rep) == Some(h.states[h.last() as usize].items)
+                Err(_) => false
+            }
+            print("  again without the fault: {said(r2)}; the new store is the old one: {whole}")
+        }
+    }
+    print("  the source is unchanged: {fs.read(data(src)).unwrap() == img}")
+    let g2 = fs.remove_all(dst)
+}
+
+/// A power loss during and after a salvage: the destination holds the whole store, if
+/// `salvage` returned `Ok` before, and else no store or the whole one.
+fn power(src: List[u8], h: oracle.History) uses io, fs, clock {
+    print("13. the process stops during the salvage, then a power loss; and a power loss after it returned")
+    let truth = h.states[h.last() as usize].items
+    let mut total: u64 = 0
+    {
+        let dst = util.fresh("salvage-fault-dst")
+        let gone = fs.remove_all(dst)
+        let io = vfs.faulty()
+        let r = kv.salvage_with(src, dst, io).unwrap()
+        total = vfs.ops(io)
+    }
+    let mut none: u64 = 0
+    let mut whole: u64 = 0
+    let mut bad: u64 = 0
+    let mut errors: u64 = 0
+    let mut n: u64 = 1
+    while n <= total + 1 {
+        let dst = util.fresh("salvage-fault-dst")
+        let gone = fs.remove_all(dst)
+        let io = vfs.faulty()
+        vfs.halt_after(io, n)
+        let r = kv.salvage_with(src, dst, io)
+        if r.is_err() { errors += 1 }
+        vfs.crash(io, if n % 3 == 0 { 0 } else { n })
+        if !fs.exists(data(dst)) {
+            none += 1
+            if r.is_ok() { bad += 1 }
+        } else {
+            match kv.open(dst, kv.options()) {
+                Ok(st) => {
+                    if st.scan(kv.all()).unwrap() == truth && st.check().is_ok() { whole += 1 } else { bad += 1 }
+                    let closed = st.close()
+                }
+                Err(_) => { bad += 1 }
+            }
+        }
+        let step: u64 = if n < 40 || n + 40 > total { 1 } else { 7 }
+        n += step
+    }
+    print("  a salvage of this store is {total} file operations; stopped after each of the first 40, every seventh after, and each of the last 40, with a power loss after each stop:")
+    print("  {errors} returned an error; the destination then held no store {none} times and the whole store {whole} times; wrong: {bad}")
+    let g = fs.remove_all(util.fresh("salvage-fault-dst"))
+}
+
+type Tally = {
+    episodes: u64, acked: u64, failed: u64, refused: u64, closes: u64, drops: u64, strict: u64, partial: u64,
+    rotted: u64, faults: u64, io_errors: u64, corrupt: u64, whole: u64, ranges: u64, older: u64,
+    verified: u64, unverified: u64, above: u64, crashed: u64, left: u64, unread: u64, bad: u64
+}
+
+/// The life of a store on the Sim, up to its end: its history, and the sequence of the
+/// last write that nothing may have lost (the last durable one after a power loss, the
+/// last acknowledged one when the machine stayed up).
+fn lifetime(name: str, ep: u64, dir: List[u8], inout r: util.Rng, sync: kv.Sync, node_bytes: usize, space: u64, inout t: Tally) -> (oracle.History, u64) uses io, fs, clock {
+    let io = vfs.faulty()
+    let st = kv.open_with(dir, opts(sync, node_bytes), io).unwrap()
+    let mut h = oracle.history()
+    let always = match sync {
+        kv.Always => true
+        _ => false
+    }
+    // the last state that is on disk for certain, and the last that was acknowledged
+    let mut durable: u64 = 0
+    let c = r.below(10)
+    if c < 3 {
+        vfs.inject(io, vfs.ANY, r.below(120), 1 + (r.below(3) as i32), 1 + r.below(3))
+    } else if c < 6 {
+        let kinds = List[vfs.WRITE, vfs.SYNC, vfs.TRUNCATE, vfs.RENAME, vfs.SYNC_DIR, vfs.WRITE, vfs.SYNC, vfs.OPEN]
+        vfs.inject(io, kinds[r.below(8) as usize], r.below(12), 1 + (r.below(3) as i32), 1 + r.below(3))
+    } else if c < 8 {
+        vfs.halt_after(io, 1 + r.below(150))
+    }
+    let rounds = 3 + r.below(36)
+    for round in 0..rounds {
+        let last = h.last()
+        let what = r.below(24)
+        if what == 0 {
+            if st.sync().is_ok() { durable = last }
+            continue
+        }
+        if what < 3 {
+            if st.compact().is_ok() { durable = last }
+            continue
+        }
+        let p = oracle.plan(inout r, h.states[last as usize], last, space)
+        match st.write(p.b) {
+            Ok(ver) => {
+                if p.changes > 0 {
+                    if ver != last + 1 { t.bad += 1 }
+                    h.states.push(p.next)
+                    if always { durable = last + 1 }
+                }
+                t.acked += 1
+            }
+            Err(kv.Io(_)) => {
+                if p.changes > 0 { h.attempts.push(oracle.Attempt(last + 1, p.next)) }
+                t.failed += 1
+            }
+            Err(kv.Failed) => { t.refused += 1 }
+            Err(e) => {
+                print("{name}, episode {ep}: a write returned {e}")
+                t.bad += 1
+            }
+        }
+    }
+    let halted = vfs.halted(io)
+    if !halted { vfs.clear(io) }
+    let how = if halted { 1 + r.below(3) } else { r.below(4) }
+    let mut floor = h.last()
+    if how == 0 {
+        let closed = st.close()
+        t.closes += 1
+    } else if how == 1 {
+        t.drops += 1
+    } else if how == 2 {
+        vfs.crash(io, 0)
+        floor = durable
+        t.strict += 1
+    } else {
+        vfs.crash(io, 1 + r.below(1000000))
+        floor = durable
+        t.partial += 1
+    }
+    t.episodes += 1
+    (h, floor)
+}
+
+fn episode(name: str, ep: u64, inout r: util.Rng, sync: kv.Sync, node_bytes: usize, space: u64, inout t: Tally) uses io, fs, clock {
+    let dir = util.fresh("salvage-ep")
+    let dst = util.fresh("salvage-ep-dst")
+    let gone = fs.remove_all(dst)
+    // the store's process is gone when `lifetime` returns: its descriptors and its lock with it
+    let (h, floor) = lifetime(name, ep, dir, inout r, sync, node_bytes, space, inout t)
+    // damage of the other kind
+    let mut rot = false
+    let mut header = false
+    if r.below(3) == 0 {
+        let mut img = fs.read(data(dir)).unwrap()
+        let size = img.len() as u64
+        if size > 0 {
+            rot = true
+            t.rotted += 1
+            if r.below(2) == 0 {
+                let n = 1 + r.below(3)
+                for i in 0..n {
+                    let at = r.below(size)
+                    if at < 64 { header = true }
+                    oracle.flip(inout img, at, r.below(8))
+                }
+            } else {
+                let from = r.below(size)
+                if from < 64 { header = true }
+                oracle.zero(inout img, from, from + 1 + r.below(1200))
+            }
+            fs.write(data(dir), img).unwrap()
+        }
+    }
+    // the salvage, on a Sim of its own (the process that salvages is another one)
+    let io2 = vfs.faulty()
+    if r.below(2) == 0 {
+        vfs.inject(io2, vfs.ANY, r.below(60), 1 + (r.below(3) as i32), 1 + r.below(3))
+        t.faults += 1
+    }
+    let before = fs.read(data(dir)).unwrap()
+    let mut res = kv.salvage_with(dir, dst, io2)
+    match res {
+        Err(kv.Io(_)) => {
+            t.io_errors += 1
+            vfs.clear(io2)
+            if fs.exists(data(dst)) {
+                // the new file had its name, and after the fsync of the directory failed it
+                // could not be removed either: it is a whole store then
+                t.left += 1
+                match kv.open(dst, kv.options()) {
+                    Ok(left) => {
+                        if left.check().is_err() { t.bad += 1 }
+                        let closed = left.close()
+                    }
+                    Err(_) => { t.bad += 1 }
+                }
+                let cleared = fs.remove_all(dst)
+            }
+            res = kv.salvage_with(dir, dst, io2)
+        }
+        _ => {}
+    }
+    vfs.clear(io2)
+    if fs.read(data(dir)).unwrap() != before { t.bad += 1 }
+    match res {
+        Ok(rep) => {
+            if r.below(3) == 0 {
+                vfs.crash(io2, r.below(1000))
+                t.crashed += 1
+            }
+            match content(dst, rep) {
+                Some(got) => {
+                    let wrong = oracle.judge(h, rep, got, rep.history_verified)
+                    if wrong.len() > 0 {
+                        print("{name}, episode {ep}: {wrong[0]}")
+                        t.bad += 1
+                    }
+                    if rep.read_errors > 0 { t.unread += 1 }
+                    // a read of the source that was refused is damage of the other kind too
+                    if !rot && rep.read_errors == 0 {
+                        let mut low = rep.sequence < floor
+                        for l in rep.lost {
+                            if l.sequence < floor { low = true }
+                        }
+                        if low {
+                            print("{name}, episode {ep}: the salvage is before the last durable write ({rep.sequence}, floor {floor})")
+                            t.bad += 1
+                        }
+                    }
+                    if rep.complete() { t.whole += 1 }
+                    if rep.sequence > h.last() { t.above += 1 }
+                    t.ranges += rep.lost.len() as u64
+                    t.older += rep.older
+                    if rep.history_verified { t.verified += 1 } else { t.unverified += 1 }
+                }
+                None => {
+                    print("{name}, episode {ep}: the new store is not what the report says")
+                    t.bad += 1
+                }
+            }
+        }
+        Err(kv.Corrupt(_)) => {
+            t.corrupt += 1
+            if !header {
+                print("{name}, episode {ep}: refused although the header is whole")
+                t.bad += 1
+            }
+        }
+        Err(e) => {
+            print("{name}, episode {ep}: salvage: {e}")
+            t.bad += 1
+        }
+    }
+}
+
+fn run(name: str, seed: u64, episodes: u64, sync: kv.Sync, node_bytes: usize, space: u64) uses io, fs, clock {
+    let mut r = util.rng(seed)
+    let mut t = Tally(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    for ep in 0..episodes { episode(name, ep, inout r, sync, node_bytes, space, inout t) }
+    print("{name}: {t.episodes} episodes; {t.acked} writes acknowledged, {t.failed} failed with Io, {t.refused} refused by a failed store")
+    print("  ends: {t.closes} closes, {t.drops} processes gone, {t.strict} power losses that kept what was synced, {t.partial} that kept random parts of the rest; {t.rotted} files then had bits changed or a range zeroed")
+    print("  salvages: {t.faults} with a fault of their own, {t.io_errors} of them failed with Io and were run again ({t.left} had left the whole new store behind, its directory's fsync and then its removal having failed); {t.unread} went on past reads that were refused; {t.corrupt} refused, the header being damaged; {t.crashed} followed by a power loss")
+    print("  salvaged whole: {t.whole}; lost ranges: {t.ranges}, filled with {t.older} entries from earlier states; a write that had returned an error was the salvaged state {t.above} times")
+    print("  history verified (the result then compared exactly): {t.verified}; not verified: {t.unverified}")
+    print("  wrong: {t.bad}")
+    let g1 = fs.remove_all(util.fresh("salvage-ep"))
+    let g2 = fs.remove_all(util.fresh("salvage-ep-dst"))
+}
+
+fn main() uses io, fs, clock {
+    // a sound store, made without the Sim
+    let src = util.fresh("salvage-fault-src")
+    let mut o = opts(kv.Never, 256)
+    o.auto_compact = false
+    let st = kv.open(src, o).unwrap()
+    let mut h = oracle.history()
+    let mut r = util.rng(21)
+    oracle.work(st, inout h, inout r, 120, 80)
+    st.close().unwrap()
+    let img = fs.read(data(src)).unwrap()
+    for id in 1..13 { one_case(id as i32, src, h, img) }
+    power(src, h)
+    let gone = fs.remove_all(src)
+    run("salvage-faults-always", 31, 300, kv.Always, 256, 80)
+    run("salvage-faults-never", 32, 300, kv.Never, 256, 80)
+    run("salvage-faults-always-default-nodes", 33, 150, kv.Always, 4096, 400)
+    run("salvage-faults-never-few-keys", 34, 150, kv.Never, 512, 12)
+}

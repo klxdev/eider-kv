@@ -1,0 +1,412 @@
+//! kv.rescue: reading what is left of a damaged store's file into a new file. Internal to
+//! the package: `kv.salvage` is the API, and README.md ("Salvage") says what it promises.
+//!
+//! The file is records with a checksum each (kv.format), and a record is used here only
+//! when its checksum holds, so nothing that is copied was ever anything but what the store
+//! wrote at that place. What `open` does not do and this does:
+//!
+//! - it takes the newest commit record whose own sum holds over the sums stored in its
+//!   block's records, whether or not those records are whole (`open` requires the whole
+//!   block, and every block since the last fsync that the commit knows of);
+//! - it walks that commit's tree and copies every entry it can read. Where a node (or a
+//!   value's record) is damaged, the keys that node covered are known from the branch
+//!   above it: for that range of keys it goes to the newest commit that lies wholly before
+//!   the damaged record in the file, whose tree cannot contain that record, and copies the
+//!   range from there, with the same rule for damage it meets on the way. So a lost range
+//!   is filled with the state it had at an earlier write, as far as the file still has one;
+//! - a read that the operating system refuses counts as damage (4096 bytes at a time).
+//!
+//! Entries arrive in key order, so the new file is written as a compaction writes one
+//! (`tree.Builder`): full nodes, the entries' versions unchanged, one commit record.
+
+import std.bytes
+import std.fd
+import kv.file as vfs
+import kv.format as f
+import kv.tree
+
+/// A range of keys: from `lo` (included; the empty key is the lowest) up to `hi`
+/// (excluded; no upper end when `bounded` is false).
+pub(pkg) type Range = { lo: List[u8], bounded: bool, hi: List[u8] }
+
+pub(pkg) fn everything() -> Range { Range(List.new(), false, List.new()) }
+
+fn has(r: Range, k: List[u8]) -> bool {
+    bytes.compare(k, r.lo) >= 0 && (!r.bounded || bytes.compare(k, r.hi) < 0)
+}
+
+fn empty(r: Range) -> bool { r.bounded && bytes.compare(r.lo, r.hi) >= 0 }
+
+fn both(a: Range, b: Range) -> Range {
+    let lo = if bytes.compare(a.lo, b.lo) >= 0 { a.lo } else { b.lo }
+    if !a.bounded { return Range(lo, b.bounded, b.hi) }
+    if !b.bounded { return Range(lo, true, a.hi) }
+    Range(lo, true, if bytes.compare(a.hi, b.hi) <= 0 { a.hi } else { b.hi })
+}
+
+/// A range of keys that the newest state could not be read for. `sequence` is the
+/// sequence of the earlier state its `entries` entries were copied from (0: the file has
+/// no earlier state of it, and nothing was copied).
+pub(pkg) type Lost = { range: Range, sequence: u64, entries: u64 }
+
+/// What `run` did (kv.Salvage has the fields' meanings).
+pub(pkg) type Report = {
+    sequence: u64, expected: u64, entries: u64, older: u64, lost: List[Lost], damaged: u64,
+    read_errors: u64, tail_bytes: u64, header_repaired: bool, history_verified: bool, unordered: u64
+}
+
+/// The damaged file.
+type Src = { io: vfs.Io, fd: i32, size: u64, salt: u64 }
+
+/// A range being filled from an earlier state: where the part not yet reported begins
+/// (`open`: there is such a part), the state's sequence, the entries copied into it.
+type Piece = { lo: List[u8], open: bool, seq: u64, n: u64 }
+
+/// The work in progress: the new file's builder, the last key written, the counts, and
+/// the ranges being filled from earlier states, innermost last.
+type Ctx = { b: tree.Builder, any: bool, last: List[u8], inline_max: usize, older: u64, lost: List[Lost], damaged: u64, read_errors: u64, unordered: u64, pieces: List[Piece] }
+
+// ---- reading the damaged file
+
+const PIECE: u64 = 4096
+
+/// The `len` bytes at `off`, or fewer when the file ends before. What the operating
+/// system refuses to read comes back as zeros, 4096 bytes at a time, and is counted.
+fn read(s: Src, off: u64, len: usize, inout errors: u64) -> List[u8] uses io {
+    match tree.read_exact(s.io, s.fd, off, len) {
+        Ok(b) => { return b }
+        Err(_) => {}
+    }
+    let mut out: List[u8] = List.new()
+    let mut at = off.copy()
+    let end = if off + (len as u64) < s.size { off + (len as u64) } else { s.size }
+    while at < end {
+        let room = PIECE - at % PIECE
+        let step = if end - at < room { end - at } else { room }
+        let n = step as usize
+        let mut got: List[u8] = List.new()
+        match tree.read_exact(s.io, s.fd, at, n) {
+            Ok(b) => { got = b }
+            Err(_) => { errors += 1 }
+        }
+        out.extend(got)
+        for i in got.len()..n { out.push(0) }
+        at += n as u64
+    }
+    out
+}
+
+/// The record at `p` if it is whole: its bytes, checked.
+fn record(s: Src, p: f.Ptr, inout errors: u64) -> Option[List[u8]] uses io {
+    if p.off < f.HEADER_LEN || (p.len as usize) < f.OVERHEAD || p.off + (p.len as u64) > s.size { return None }
+    let rec = read(s, p.off, p.len as usize, inout errors)
+    if rec.len() != (p.len as usize) { return None }
+    match f.unseal(rec, p.off, s.salt) {
+        Ok(_) => Some(rec)
+        Err(_) => None
+    }
+}
+
+/// Bytes of the file held for a run of small reads.
+type Win = { at: u64, buf: List[u8] }
+
+const SCAN: u64 = 65536
+
+/// The `n` bytes at `off` (which lie before `limit`), through the window.
+fn peek(s: Src, inout w: Win, off: u64, n: usize, limit: u64, inout errors: u64) -> List[u8] uses io {
+    if off < w.at || off + (n as u64) > w.at + (w.buf.len() as u64) {
+        let mut want = if limit - off > SCAN { SCAN } else { limit - off }
+        if want < (n as u64) { want = n as u64 }
+        w.buf = read(s, off, want as usize, inout errors)
+        w.at = off
+    }
+    let o = (off - w.at) as usize
+    if o + n > w.buf.len() { return List.new() }
+    w.buf.slice(o, o + n)
+}
+
+/// A commit record and its offset.
+pub(pkg) type Found = { at: u64, c: f.Commit }
+
+/// The commit record at `at`, if there is one whose sum holds over the sums that the
+/// records of its block carry. The records themselves are not checked: one of them may
+/// be damaged inside, which whoever reads it will find. A block whose records no longer
+/// follow each other up to the commit record (a damaged length) gives `None`.
+fn commit_at(s: Src, at: u64, inout errors: u64) -> Option[f.Commit] uses io {
+    if at < f.HEADER_LEN || at + f.COMMIT_LEN > s.size { return None }
+    let rec = read(s, at, f.COMMIT_LEN as usize, inout errors)
+    let c = match f.decode_commit(rec) {
+        Some(c) => c
+        None => { return None }
+    }
+    if c.block_start < f.HEADER_LEN || c.block_start > at || c.durable > c.block_start || c.durable < f.HEADER_LEN { return None }
+    if c.prev != 0 && c.prev + f.COMMIT_LEN > c.block_start { return None }
+    if c.root.off != 0 && (c.root.off < f.HEADER_LEN || c.root.off + (c.root.len as u64) > at) { return None }
+    let mut sums: List[u8] = List.new()
+    let mut pos = c.block_start
+    let mut w = Win(0, List.new())
+    while pos < at {
+        if at - pos < (f.OVERHEAD as u64) { return None }
+        let head = peek(s, inout w, pos, 5, at, inout errors)
+        if head.len() != 5 { return None }
+        let total = f.get32(head, 1) + (f.OVERHEAD as u64)
+        if (head[0] != f.LEAF && head[0] != f.BRANCH && head[0] != f.VALUE) || total > at - pos { return None }
+        let sum = peek(s, inout w, pos + total - 8, 8, at, inout errors)
+        if sum.len() != 8 { return None }
+        sums.extend(sum)
+        pos += total
+    }
+    if f.commit_sum(rec, sums, at, s.salt) != f.get64(rec, 65) { return None }
+    Some(c)
+}
+
+/// The newest commit record that ends at or before `limit` (`commit_at`).
+fn commit_before(s: Src, limit: u64, inout errors: u64) -> Option[Found] uses io {
+    let mark = f.end_mark()
+    let floor = f.HEADER_LEN + f.COMMIT_LEN
+    let mut hi = if limit < s.size { limit } else { s.size }
+    while hi >= floor {
+        // end marks that end in (lo, hi]; a mark may begin up to 7 bytes before lo
+        let lo = if hi - f.HEADER_LEN > SCAN { hi - SCAN } else { f.HEADER_LEN }
+        let from = if lo >= f.HEADER_LEN + 7 { lo - 7 } else { f.HEADER_LEN }
+        let buf = read(s, from, (hi - from) as usize, inout errors)
+        let mut i = buf.len()
+        while i >= 8 {
+            if buf[i - 1] == mark[7] && buf[i - 2] == mark[6] && buf[i - 8] == mark[0] {
+                let end = from + (i as u64)
+                if end >= floor {
+                    match commit_at(s, end - f.COMMIT_LEN, inout errors) {
+                        Some(c) => { return Some(Found(end - f.COMMIT_LEN, c)) }
+                        None => {}
+                    }
+                }
+            }
+            i -= 1
+        }
+        if lo == f.HEADER_LEN { break }
+        hi = lo
+    }
+    None
+}
+
+/// Whether every block from the one of `top` back to the offset that `top` names as
+/// synced is tied to it: each commit record names the one before, which ends where its
+/// own block begins and whose sum holds. Then every record after that offset that passes
+/// its checksum is the one `top`'s history wrote there (its sum is in a block's commit
+/// sum), and the records before it were on disk before `top` was written.
+fn tied(s: Src, top: Found, inout errors: u64) -> bool uses io {
+    let floor = top.c.durable
+    let mut start = top.c.block_start
+    let mut prev = top.c.prev
+    while start > floor {
+        if prev == 0 || prev + f.COMMIT_LEN != start { return false }
+        match commit_at(s, prev, inout errors) {
+            Some(c) => {
+                start = c.block_start
+                prev = c.prev
+            }
+            None => { return false }
+        }
+    }
+    true
+}
+
+/// The header's salt and node size. A header whose checksum does not hold may still have
+/// its salt, or its salt with one bit changed: a salt is the right one when a commit
+/// record of the file holds with it. `repaired`: it was found that way.
+type Head = { salt: u64, node_bytes: usize, repaired: bool }
+
+fn head_of(io: vfs.Io, n: i32, size: u64, inout errors: u64) -> Result[Head, tree.Fault] uses io {
+    if size < f.HEADER_LEN { return Err(tree.Damaged(String.from("the file is shorter than a header: there is nothing to read"))) }
+    let h = tree.read_exact(io, n, 0, f.HEADER_LEN as usize)?
+    if h.len() != (f.HEADER_LEN as usize) { return Err(tree.Damaged(String.from("the file is shorter than a header: there is nothing to read"))) }
+    match f.decode_header(h) {
+        Ok(head) => {
+            if head.node_bytes >= 256 && head.node_bytes <= 16384 { return Ok(Head(head.salt, head.node_bytes, false)) }
+        }
+        Err(_) => {}
+    }
+    let node = f.get32(h, 12) as usize
+    let node_bytes: usize = if node >= 256 && node <= 16384 { node } else { 4096 }
+    let raw = f.get64(h, 16)
+    // the commit records to try the candidates on: the newest few places with an end mark
+    let mark = f.end_mark()
+    let mut ends: List[u64] = List.new()
+    let mut hi = size.copy()
+    while hi >= f.HEADER_LEN + f.COMMIT_LEN && ends.len() < 8 {
+        let lo = if hi - f.HEADER_LEN > SCAN { hi - SCAN } else { f.HEADER_LEN }
+        let from = if lo >= f.HEADER_LEN + 7 { lo - 7 } else { f.HEADER_LEN }
+        let buf = read(Src(io, n, size, 0), from, (hi - from) as usize, inout errors)
+        let mut i = buf.len()
+        while i >= 8 && ends.len() < 8 {
+            if buf[i - 1] == mark[7] && buf[i - 2] == mark[6] && buf[i - 8] == mark[0] { ends.push(from + (i as u64)) }
+            i -= 1
+        }
+        if lo == f.HEADER_LEN { break }
+        hi = lo
+    }
+    let n_bits: u64 = 64
+    for bit in 0..(n_bits + 1) {
+        let salt = if bit == 0 { raw } else { raw ^ (1 << (bit - 1)) }
+        for end in ends {
+            if end < f.HEADER_LEN + f.COMMIT_LEN { continue }
+            if commit_at(Src(io, n, size, salt), end - f.COMMIT_LEN, inout errors).is_some() { return Ok(Head(salt, node_bytes, true)) }
+        }
+    }
+    Err(tree.Damaged(String.from("the header is damaged and no commit record holds with the salt it has, or with one bit of it changed: no record can be checked")))
+}
+
+// ---- writing what is found
+
+/// Adds an entry to the new file. Entries arrive in key order; one that does not is left
+/// out and counted (it would take a tree that passes its checksums and is out of order).
+fn emit(inout x: Ctx, key: List[u8], ver: u64, value: List[u8]) -> Result[bool, tree.Fault] uses io {
+    if x.any && bytes.compare(key, x.last) <= 0 {
+        x.unordered += 1
+        return Ok(false)
+    }
+    let val = if value.len() <= x.inline_max { f.Inline(value) } else { f.Stored(tree.add_value(inout x.b, value)?) }
+    tree.add(inout x.b, key, ver, val)?
+    x.any = true
+    x.last = key
+    let top = x.pieces.len()
+    if top > 0 {
+        x.pieces[top - 1].n += 1
+        x.older += 1
+    }
+    Ok(true)
+}
+
+/// The record at `x_off` that the tree being walked needs for the keys of `r` is damaged.
+/// The range is filled from the newest state before that record, and reported.
+fn damage(s: Src, inout x: Ctx, r: Range, x_off: u64) -> Result[bool, tree.Fault] uses io {
+    x.damaged += 1
+    if empty(r) { return Ok(true) }
+    // the range being filled around it: what it has up to here is reported as its own
+    let top = x.pieces.len()
+    if top > 0 {
+        let p = x.pieces[top - 1]
+        if p.open && bytes.compare(p.lo, r.lo) < 0 { x.lost.push(Lost(Range(p.lo, true, r.lo), p.seq, p.n)) }
+    }
+    fill(s, inout x, r, x_off)?
+    if top > 0 {
+        x.pieces[top - 1].n = 0
+        x.pieces[top - 1].open = r.bounded
+        x.pieces[top - 1].lo = r.hi
+    }
+    Ok(true)
+}
+
+/// Copies the keys of `r` from the newest commit that ends at or before `x_off`.
+fn fill(s: Src, inout x: Ctx, r: Range, x_off: u64) -> Result[bool, tree.Fault] uses io {
+    let found = commit_before(s, x_off, inout x.read_errors)
+    let from = match found {
+        Some(c) => c
+        None => {
+            x.lost.push(Lost(r, 0, 0))
+            return Ok(true)
+        }
+    }
+    x.pieces.push(Piece(r.lo, true, from.c.seq, 0))
+    walk(s, inout x, from.c.root, everything(), r)?
+    let p = x.pieces[x.pieces.len() - 1]
+    let rest = Range(p.lo, r.bounded, r.hi)
+    if p.open && !empty(rest) { x.lost.push(Lost(rest, p.seq, p.n)) }
+    x.pieces.pop()
+    Ok(true)
+}
+
+/// Copies the entries of the subtree at `p` that are in `clip`, in key order. `own` is
+/// the range of keys the tree gives this node (from the branches above it).
+fn walk(s: Src, inout x: Ctx, p: f.Ptr, own: Range, clip: Range) -> Result[bool, tree.Fault] uses io {
+    if p.off == 0 { return Ok(true) }
+    let want = both(own, clip)
+    if empty(want) { return Ok(true) }
+    let rec = match record(s, p, inout x.read_errors) {
+        Some(r) => r
+        None => { return damage(s, inout x, want, p.off) }
+    }
+    if rec[0] != f.LEAF && rec[0] != f.BRANCH { return damage(s, inout x, want, p.off) }
+    let node = f.decode(rec)
+    let n = node.keys.len()
+    // the node's keys ascend and lie in its range (a branch's first key is not looked at)
+    let first: usize = if node.leaf { 0 } else { 1 }
+    for i in first..n {
+        if !has(own, node.keys[i]) || (i > first && bytes.compare(node.keys[i - 1], node.keys[i]) >= 0) { return damage(s, inout x, want, p.off) }
+    }
+    if node.leaf {
+        for i in 0..n {
+            let key = node.keys[i]
+            if !has(clip, key) { continue }
+            match node.vals[i] {
+                f.Inline(v) => { emit(inout x, key, node.vers[i], v)? }
+                f.Fresh(v) => { emit(inout x, key, node.vers[i], v)? }
+                f.Stored(vp) => {
+                    let whole = match record(s, vp, inout x.read_errors) {
+                        Some(v) => if v[0] == f.VALUE { Some(v.slice(5, v.len() - 8)) } else { None }
+                        None => None
+                    }
+                    match whole {
+                        Some(v) => { emit(inout x, key, node.vers[i], v)? }
+                        None => {
+                            // this key alone: the keys from it up to the next possible key
+                            let mut next = key.copy()
+                            next.push(0)
+                            damage(s, inout x, Range(key, true, next), vp.off)?
+                        }
+                    }
+                }
+            }
+        }
+        return Ok(true)
+    }
+    for i in 0..n {
+        let lo = if i == 0 { own.lo } else { node.keys[i] }
+        let kid = if i + 1 < n { Range(lo, true, node.keys[i + 1]) } else { Range(lo, own.bounded, own.hi) }
+        walk(s, inout x, node.kids[i], kid, clip)?
+    }
+    Ok(true)
+}
+
+/// Reads the store file open as `src` (`size` bytes) and writes what it finds as a new
+/// store file to `dst` (an empty file open for writing), synced. The salt of the new
+/// file is `salt`.
+pub(pkg) fn run(io: vfs.Io, src: i32, size: u64, dst: i32, salt: u64) -> Result[Report, tree.Fault] uses io, fs, clock {
+    let mut errors: u64 = 0
+    let head = head_of(io, src, size, inout errors)?
+    let s = Src(io, src, size, head.salt)
+    tree.write_exact(io, dst, f.encode_header(head.node_bytes, salt), 0)?
+    let b = tree.builder(io, dst, f.HEADER_LEN, salt, head.node_bytes)
+    let mut x = Ctx(b, false, List.new(), head.node_bytes / 8, 0, List.new(), 0, errors, 0, List.new())
+    let mut rep = Report(0, 0, 0, 0, List.new(), 0, 0, 0, head.repaired, true, 0)
+    match commit_before(s, size, inout x.read_errors) {
+        Some(top) => {
+            rep.sequence = top.c.seq
+            rep.expected = top.c.count
+            rep.tail_bytes = size - (top.at + f.COMMIT_LEN)
+            rep.history_verified = tied(s, top, inout x.read_errors)
+            walk(s, inout x, top.c.root, everything(), everything())?
+        }
+        None => {
+            // no write is whole: an empty store, unless the file holds more than a header
+            rep.tail_bytes = size - f.HEADER_LEN
+            if size > f.HEADER_LEN { x.lost.push(Lost(everything(), 0, 0)) }
+        }
+    }
+    let root = tree.finish(inout x.b)?
+    tree.flush(inout x.b)?
+    let at = x.b.pos
+    let c = f.Commit(rep.sequence, root, x.b.count, x.b.live, at, 0, at)
+    tree.write_exact(io, dst, f.encode_commit(c, List.new(), at, salt), at)?
+    match vfs.sync(io, dst, false) {
+        Ok(_) => {}
+        Err(e) => { return Err(tree.Disk(e)) }
+    }
+    rep.entries = x.b.count
+    rep.older = x.older
+    rep.lost = x.lost
+    rep.damaged = x.damaged
+    rep.read_errors = x.read_errors
+    rep.unordered = x.unordered
+    Ok(rep)
+}

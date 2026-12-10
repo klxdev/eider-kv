@@ -1,0 +1,415 @@
+//! `kv.salvage` on files that were damaged on purpose, judged against the history of the
+//! store that wrote them (tests/oracle.ei): every state the store went through is kept,
+//! by sequence, so the test knows what any write ever stored.
+//!
+//! The first part damages one file in named ways and prints what `open_read_only` makes
+//! of it and what `salvage` reports. The second part damages the files of several stores
+//! at random, many times: bits changed, the file cut off, ranges zeroed or overwritten
+//! with random bytes, and mixtures. After every salvage:
+//!
+//! - every entry of the new store was written (key, value and version are those of a
+//!   write in the history);
+//! - outside the ranges the report names as lost, the new store holds exactly the state
+//!   with the report's sequence, and inside each lost range exactly the state with the
+//!   range's sequence, which is an earlier one (or nothing): so an older value appears
+//!   only where the report says so;
+//! - when the damage misses the header, the last commit record and every record of the
+//!   current tree, nothing is lost: the new store is the old one;
+//! - `salvage` fails only when the header is damaged; the damaged file is not changed;
+//!   the new store opens, passes `check()`, and has the entries, the versions and the
+//!   sequence the report names.
+
+import std.bytes
+import std.fs
+import kv
+import kv.format as f
+import kv.tests.oracle as oracle
+import kv.tests.util as util
+
+fn b(s: str) -> List[u8] { s.bytes() }
+
+fn said[T](r: Result[T, kv.Error]) -> String {
+    match r {
+        Ok(_) => String.from("Ok")
+        Err(e) => {
+            let mut s = String.from("Err, ")
+            e.show(inout s)
+            s
+        }
+    }
+}
+
+fn opts(node_bytes: usize) -> kv.Options {
+    let mut o = kv.options()
+    o.sync = kv.Never
+    o.node_bytes = node_bytes
+    o.auto_compact = false
+    o.cache_bytes = 0
+    o
+}
+
+fn range_text(l: kv.Lost) -> String {
+    let mut s = String.from("[")
+    if l.lo.len() == 0 { s.push_str("the first key") } else { s.append(util.text(l.lo)) }
+    s.push_str(", ")
+    if !l.bounded { s.push_str("the end") } else if l.hi[l.hi.len() - 1] == 0 {
+        // the key itself and nothing after it
+        s = String.from("[only ")
+        s.append(util.text(l.hi.slice(0, l.hi.len() - 1)))
+    } else { s.append(util.text(l.hi)) }
+    s.push_str(if l.bounded && l.hi[l.hi.len() - 1] == 0 { "]" } else { ")" })
+    s
+}
+
+/// The entries of the store in `dir`, with what a look at it says.
+fn content(dir: List[u8], rep: kv.Salvage) -> (List[kv.Entry], String) uses io, fs, clock {
+    let st = match kv.open(dir, kv.options()) {
+        Ok(s) => s
+        Err(e) => {
+            let mut s = String.from("does not open: ")
+            e.show(inout s)
+            return (List.new(), s)
+        }
+    }
+    let got = st.scan(kv.all()).unwrap()
+    let mut s = String.from("opens, check ")
+    s.append(said(st.check()))
+    let agrees = st.sequence().unwrap() == rep.sequence && st.len().unwrap() == rep.entries
+    s.push_str(if agrees { ", the sequence and the number of entries of the report" } else { ", NOT the sequence or the number of entries of the report" })
+    let closed = st.close()
+    (got, s)
+}
+
+fn show(rep: kv.Salvage) uses io {
+    let mut extra = String.from("")
+    if rep.header_repaired { extra.push_str(", the header's salt was recovered") }
+    if !rep.history_verified { extra.push_str(", history not verified") }
+    print("  salvage: the state with sequence {rep.sequence} ({rep.expected} entries); {rep.entries} entries written, {rep.older} of them from earlier states; {rep.damaged} damaged records met; {rep.tail_bytes} bytes after the state's end{extra}")
+    for l in rep.lost {
+        if l.sequence == 0 { print("    lost {range_text(l)}: no earlier state of it in the file") } else { print("    lost {range_text(l)}: {l.entries} entries, as of sequence {l.sequence}") }
+    }
+}
+
+/// One named case: the file `img` of a store with the history `h`.
+fn case(title: str, h: oracle.History, img: List[u8]) uses io, fs, clock {
+    print(title)
+    let src = util.fresh("salvage-src")
+    let dst = util.fresh("salvage-dst")
+    let gone = fs.remove_all(dst)
+    oracle.plant(src, img)
+    match kv.open_read_only(src, kv.options()) {
+        Ok(ro) => {
+            let mut bad: u64 = 0
+            let all = ro.scan(kv.all())
+            let seq = ro.sequence().unwrap()
+            print("  open_read_only: Ok, at sequence {seq} of {h.last()}; check(): {said(ro.check())}; a scan of everything: {said(all)}")
+            let closed = ro.close()
+        }
+        Err(e) => print("  open_read_only: {e}")
+    }
+    match kv.salvage(src, dst) {
+        Ok(rep) => {
+            show(rep)
+            let (got, look) = content(dst, rep)
+            let wrong = oracle.judge(h, rep, got, true)
+            let mut verdict = String.from("nothing wrong")
+            if wrong.len() > 0 {
+                verdict = String.from("WRONG:")
+                for w in wrong {
+                    verdict.push_str(" ")
+                    verdict.push_str(w)
+                    verdict.push_str(";")
+                }
+            }
+            let truth = h.states[h.last() as usize].items.len()
+            print("  against the history: {verdict}; the last state had {truth} entries")
+            print("  the new store {look}")
+        }
+        Err(e) => {
+            let there = fs.exists(fs.join(dst, "data".bytes()))
+            print("  salvage: {e}; the destination holds a store: {there}")
+        }
+    }
+    if fs.read(fs.join(src, "data".bytes())).unwrap() != img { print("  THE DAMAGED FILE WAS CHANGED") }
+    let g1 = fs.remove_all(src)
+    let g2 = fs.remove_all(dst)
+}
+
+/// A store's file after `rounds` batches (and a compaction after `compact_at` of them,
+/// when that is not 0), with its history.
+fn build(name: str, seed: u64, rounds: u64, space: u64, node_bytes: usize, compact_at: u64) -> (oracle.History, List[u8]) uses io, fs, clock {
+    let dir = util.fresh(name)
+    let st = kv.open(dir, opts(node_bytes)).unwrap()
+    let mut h = oracle.history()
+    let mut r = util.rng(seed)
+    if compact_at > 0 {
+        oracle.work(st, inout h, inout r, compact_at, space)
+        st.compact().unwrap()
+        oracle.work(st, inout h, inout r, rounds - compact_at, space)
+    } else {
+        oracle.work(st, inout h, inout r, rounds, space)
+    }
+    st.close().unwrap()
+    let img = fs.read(fs.join(dir, "data".bytes())).unwrap()
+    let gone = fs.remove_all(dir)
+    (h, img)
+}
+
+fn named() uses io, fs, clock {
+    let (h, img) = build("salvage-build", 7, 160, 80, 256, 0)
+    let (at, c) = oracle.last_commit(img)
+    let l = oracle.live(img, c.root)
+    let size = img.len() as u64
+    print("the store: {h.last()} writes, {c.count} entries in {l.leaves.len()} leaves under {l.branches.len()} branches, {l.values.len()} value records, a file of {size} bytes")
+
+    case("1. the file as it is", h, img)
+
+    let mut d = img.copy()
+    let leaf = l.leaves[l.leaves.len() / 2]
+    oracle.flip(inout d, leaf.off + 20, 3)
+    case("2. one bit changed in a leaf of the current tree", h, d)
+
+    d = img.copy()
+    let val = l.values[l.values.len() / 2]
+    oracle.flip(inout d, val.off + 10, 0)
+    case("3. one bit changed in a value record of the current tree", h, d)
+
+    d = img.copy()
+    oracle.flip(inout d, c.root.off + 9, 6)
+    case("4. one bit changed in the root of the current tree", h, d)
+
+    d = img.copy()
+    let mid = size / 2 / 512 * 512
+    oracle.zero(inout d, mid, mid + 512)
+    case("5. 512 bytes zeroed in the middle of the file", h, d)
+
+    d = img.slice(0, img.len() - 100)
+    case("6. the last 100 bytes cut off", h, d)
+
+    d = img.slice(0, img.len() / 2)
+    case("7. the file cut in half", h, d)
+
+    d = img.copy()
+    oracle.flip(inout d, at + 10, 1)
+    case("8. one bit changed in the last commit record", h, d)
+
+    d = img.copy()
+    oracle.zero(inout d, leaf.off, leaf.off + (leaf.len as u64))
+    oracle.zero(inout d, size - 4096, size - 2048)
+    oracle.flip(inout d, l.leaves[0].off + 30, 7)
+    case("9. a leaf zeroed, 2048 bytes zeroed near the end, a bit changed in the first leaf", h, d)
+
+    d = img.copy()
+    oracle.flip(inout d, 60, 2)
+    case("10. one bit changed in the header's checksum", h, d)
+
+    d = img.copy()
+    oracle.flip(inout d, 19, 5)
+    case("11. one bit changed in the header's salt", h, d)
+
+    d = img.copy()
+    oracle.zero(inout d, 16, 24)
+    case("12. the header's salt zeroed", h, d)
+
+    d = img.copy()
+    oracle.zero(inout d, 0, 512)
+    case("13. the first 512 bytes zeroed", h, d)
+
+    case("14. a file that is only a header", oracle.history(), img.slice(0, 64))
+
+    let (h2, img2) = build("salvage-build", 8, 160, 80, 256, 150)
+    let (at2, c2) = oracle.last_commit(img2)
+    let l2 = oracle.live(img2, c2.root)
+    // the lowest leaf in the file is one the compaction wrote
+    let mut low = l2.leaves[0].copy()
+    for p in l2.leaves {
+        if p.off < low.off { low = p }
+    }
+    d = img2.copy()
+    oracle.flip(inout d, low.off + 20, 3)
+    case("15. a store that was compacted ten writes ago: one bit changed in a leaf the compaction wrote", h2, d)
+}
+
+fn refusals() uses io, fs, clock {
+    print("16. refusals, and a directory without its LOCK file")
+    let (h, img) = build("salvage-build", 9, 30, 40, 256, 0)
+    let src = util.fresh("salvage-src")
+    let dst = util.fresh("salvage-dst")
+    let g0 = fs.remove_all(dst)
+    oracle.plant(src, img)
+    let none = util.fresh("salvage-none")
+    let g1 = fs.remove_all(none)
+    print("  a source directory that does not exist: {said(kv.salvage(none, dst))}; the destination was made: {fs.exists(dst)}")
+    let made = fs.mkdir_all(none)
+    print("  a source directory without a data file: {said(kv.salvage(none, dst))}")
+    let w = kv.open(src, kv.options()).unwrap()
+    print("  the source is open for writing: {said(kv.salvage(src, dst))}")
+    w.close().unwrap()
+    let ro = kv.open_read_only(src, kv.options()).unwrap()
+    let r1 = kv.salvage(src, dst)
+    print("  the source is open read-only: {said(r1)}")
+    ro.close().unwrap()
+    print("  the destination holds a store already: {said(kv.salvage(src, dst))}")
+    print("  the destination is the source: {said(kv.salvage(src, src))}")
+    let other = kv.open(dst, kv.options()).unwrap()
+    let dst2 = util.fresh("salvage-dst2")
+    fs.remove_all(fs.join(src, "LOCK".bytes())).unwrap()
+    let r2 = kv.salvage(src, dst2)
+    let locked = fs.exists(fs.join(src, "LOCK".bytes()))
+    print("  the source has no LOCK file, the destination is an empty directory: {said(r2)}, {r2.unwrap().entries} entries; a LOCK file was made in the source: {locked}")
+    let dst3 = util.fresh("salvage-dst3")
+    let held = kv.open(dst3, kv.options()).unwrap()
+    print("  the destination is open as a store: {said(kv.salvage(src, dst3))}")
+    held.close().unwrap()
+    other.close().unwrap()
+    // the salvaged store is a store like any other
+    let st = kv.open(dst2, kv.options()).unwrap()
+    let before = st.sequence().unwrap()
+    let v = st.put(b("new"), b("value")).unwrap()
+    st.compact().unwrap()
+    st.close().unwrap()
+    let again = kv.open(dst2, kv.options()).unwrap()
+    print("  the new store takes a write (sequence {before}, then {v}), a compaction and a reopen: {again.len().unwrap()} entries, check {said(again.check())}")
+    again.close().unwrap()
+    for dir in [src, dst, dst2, dst3, none] { let gone = fs.remove_all(dir) }
+}
+
+type Tally = {
+    runs: u64, kinds: List[u64], complete: u64, partial: u64, ranges: u64, older: u64, nothing: u64,
+    missing: u64, refused: u64, repaired: u64, unverified: u64, spared: u64, earlier: u64, bad: u64
+}
+
+/// Damages `img` in a random way; the byte ranges that were changed (a cut: from the new
+/// end to the old one) and the kind of damage.
+fn damage(inout r: util.Rng, inout img: List[u8]) -> (List[(u64, u64)], usize) {
+    let size = img.len() as u64
+    let mut hit: List[(u64, u64)] = List.new()
+    let kind = r.below(6) as usize
+    if kind == 0 || kind == 4 {
+        // one to three bits
+        let n = 1 + r.below(3)
+        for i in 0..n {
+            let at = r.below(size)
+            oracle.flip(inout img, at, r.below(8))
+            hit.push((at, at + 1))
+        }
+    }
+    if kind == 1 {
+        let keep = r.below(size + 1)
+        img.truncate(keep as usize)
+        hit.push((keep, size))
+    }
+    if kind == 2 || kind == 4 || kind == 5 {
+        let from = r.below(size)
+        let n = if kind == 5 { 512 * (1 + r.below(8)) } else { 1 + r.below(1500) }
+        let start = if kind == 5 { from / 512 * 512 } else { from }
+        oracle.zero(inout img, start, start + n)
+        hit.push((start, start + n))
+    }
+    if kind == 3 {
+        let from = r.below(size)
+        let n = 1 + r.below(600)
+        let mut i = from
+        while i < from + n && i < size {
+            img[i as usize] = r.below(256) as u8
+            i += 1
+        }
+        hit.push((from, from + n))
+    }
+    (hit, kind)
+}
+
+fn storm(name: str, seed: u64, stores: u64, each: u64, space: u64, node_bytes: usize, compacts: bool) uses io, fs, clock {
+    let mut r = util.rng(seed)
+    let mut kinds: List[u64] = List.new()
+    for k in 0..6 { kinds.push(0) }
+    let mut t = Tally(0, kinds, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    let src = util.fresh("salvage-src")
+    let dst = util.fresh("salvage-dst")
+    for s in 0..stores {
+        let rounds = 30 + r.below(170)
+        let compact_at = if compacts { 1 + r.below(rounds) } else { 0 }
+        let (h, img) = build("salvage-build", seed * 1000 + s, rounds, space, node_bytes, compact_at)
+        let truth = h.states[h.last() as usize]
+        for n in 0..each {
+            let mut d = img.copy()
+            let (hit, kind) = damage(inout r, inout d)
+            t.kinds[kind] += 1
+            t.runs += 1
+            oracle.plant(src, d)
+            let gone = fs.remove_all(dst)
+            let mut header = false
+            let mut live = false
+            for (from, to) in hit {
+                if from < 64 { header = true }
+                if oracle.touches_live(img, from, to) { live = true }
+            }
+            match kv.salvage(src, dst) {
+                Ok(rep) => {
+                    let (got, look) = content(dst, rep)
+                    let st = kv.open(dst, kv.options()).unwrap()
+                    if st.check().is_err() || st.sequence().unwrap() != rep.sequence || st.len().unwrap() != rep.entries { t.bad += 1 }
+                    st.close().unwrap()
+                    let wrong = oracle.judge(h, rep, got, true)
+                    if wrong.len() > 0 {
+                        print("{name}, store {s}, damage {n} (kind {kind}): {wrong[0]}")
+                        t.bad += 1
+                    }
+                    if !live {
+                        t.spared += 1
+                        if !rep.complete() || rep.sequence != h.last() || got != truth.items {
+                            print("{name}, store {s}, damage {n} (kind {kind}): the damage missed everything in use, and something is lost")
+                            t.bad += 1
+                        }
+                    }
+                    if rep.complete() { t.complete += 1 } else { t.partial += 1 }
+                    if rep.sequence < h.last() { t.earlier += 1 }
+                    t.ranges += rep.lost.len() as u64
+                    t.older += rep.older
+                    for l in rep.lost {
+                        if l.sequence == 0 { t.nothing += 1 }
+                    }
+                    // entries of the last state that the new store does not have as they were
+                    for e in truth.items {
+                        let mut there = false
+                        for g in got {
+                            if g == e { there = true }
+                        }
+                        if !there { t.missing += 1 }
+                    }
+                    if rep.header_repaired { t.repaired += 1 }
+                    if !rep.history_verified { t.unverified += 1 }
+                }
+                Err(kv.Corrupt(_)) => {
+                    t.refused += 1
+                    if !header {
+                        print("{name}, store {s}, damage {n} (kind {kind}): refused although the header is whole")
+                        t.bad += 1
+                    }
+                    if fs.exists(fs.join(dst, "data".bytes())) { t.bad += 1 }
+                }
+                Err(e) => {
+                    print("{name}, store {s}, damage {n} (kind {kind}): {e}")
+                    t.bad += 1
+                }
+            }
+            if fs.read(fs.join(src, "data".bytes())).unwrap() != d { t.bad += 1 }
+        }
+    }
+    print("{name}: {t.runs} damaged files of {stores} stores: {t.kinds[0]} with bits changed, {t.kinds[1]} cut off, {t.kinds[2]} with a range zeroed, {t.kinds[3]} with random bytes, {t.kinds[4]} with bits and a range, {t.kinds[5]} with whole sectors zeroed")
+    print("  salvaged whole: {t.complete} (in {t.spared} the damage missed everything in use); with lost ranges: {t.partial}; refused, the header being damaged: {t.refused}; the salt recovered from a damaged header: {t.repaired}")
+    print("  the salvaged state was an earlier one than the last (damage at the end of the file): {t.earlier}; history not verified: {t.unverified}")
+    print("  lost ranges: {t.ranges}, filled with {t.older} entries from earlier states, {t.nothing} of them with no earlier state; entries of the last states that are not in the new stores as they were: {t.missing}")
+    print("  wrong: {t.bad}")
+    let g1 = fs.remove_all(src)
+    let g2 = fs.remove_all(dst)
+}
+
+fn main() uses io, fs, clock {
+    named()
+    refusals()
+    storm("storm-small-nodes", 1, 12, 60, 120, 256, false)
+    storm("storm-default-nodes", 2, 8, 60, 400, 4096, false)
+    storm("storm-compacted", 3, 12, 60, 120, 256, true)
+    storm("storm-few-keys", 4, 12, 60, 10, 512, false)
+}
