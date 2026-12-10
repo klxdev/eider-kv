@@ -70,7 +70,7 @@ type Node = { path: List[u8], linked: bool, disk_path: List[u8], on_disk: bool, 
 /// named `path`, 2 `node` removed, 3 `node` renamed to `path`, replacing `other` (-1: none).
 type DirOp = { id: u64, what: i32, node: usize, path: List[u8], other: i64 }
 
-type Sim = { nodes: List[Node], fds: Map[i32, usize], dir: List[DirOp], faults: List[Fault], ops: u64, next_id: u64, halted: bool, halt_at: u64, fired: List[i32] }
+type Sim = { nodes: List[Node], fds: Map[i32, usize], dir: List[DirOp], faults: List[Fault], ops: u64, next_id: u64, halted: bool, halt_at: u64, fired: List[i32], counts: List[u64] }
 
 /// How the store reaches its files: `sim` is `None` for the operating system alone.
 pub(pkg) type Io = { sim: Option[Mutex[Sim]] }
@@ -78,7 +78,9 @@ pub(pkg) type Io = { sim: Option[Mutex[Sim]] }
 pub(pkg) fn real() -> Io { Io(None) }
 
 pub(pkg) fn faulty() -> Io {
-    Io(Some(Mutex.new(Sim(List.new(), Map.new(), List.new(), List.new(), 0, 1, false, 0, List.new()))))
+    let mut counts: List[u64] = List.new()
+    for k in 0..KINDS { counts.push(0) }
+    Io(Some(Mutex.new(Sim(List.new(), Map.new(), List.new(), List.new(), 0, 1, false, 0, List.new(), counts))))
 }
 
 // ---- what the tests set and read
@@ -139,6 +141,14 @@ pub(pkg) fn fired(io: Io) -> List[i32] {
     }
 }
 
+/// The number of operations of `kind` so far.
+pub(pkg) fn count(io: Io, kind: i32) -> u64 {
+    match io.sim {
+        Some(m) => m.modify(|inout s: Sim| -> u64 { s.counts[kind as usize] })
+        None => 0
+    }
+}
+
 pub(pkg) fn halted(io: Io) -> bool {
     match io.sim {
         Some(m) => m.modify(|inout s: Sim| -> bool { s.halted })
@@ -167,6 +177,7 @@ pub(pkg) fn kind_name(kind: i32) -> str {
 fn decide(inout s: Sim, kind: i32) -> i32 {
     if s.halted { return HALTED }
     s.ops += 1
+    s.counts[kind as usize] += 1
     if s.halt_at != 0 && s.ops >= s.halt_at {
         s.halted = true
         return HALTED

@@ -4,6 +4,8 @@
 //!
 //! - `open(dir, options())` gives a `Store`: a handle that tasks and threads share (bind
 //!   it, capture it; every copy is the same store). `close()` syncs and releases it.
+//!   `open_read_only` gives a `Store` that only reads, writes nothing to the directory
+//!   and shares it with other read-only opens, in any process.
 //! - Reads: `get`, `version`, `scan` (a `Query`: `all()`, `range(lo, hi)`, `from(lo)`,
 //!   `prefix(p)`, with `.reversed()`, `.limit(n)`, `.after(key)`, `.before(key)`), `cursor`
 //!   for long scans, `len`. `snapshot()` gives a `Snapshot` with the same reads on the
@@ -48,8 +50,10 @@ pub const MAX_BATCH_BYTES: usize = 16777216
 ///   the batch (0 for `put_if` and `delete_if`), `version` the version its key has now
 ///   (0: the key is absent). Nothing was written.
 /// - `Invalid`: an argument is outside the limits (a key too long, a batch too large, a
-///   key twice in one batch, an option out of range).
-/// - `Locked`: another `Store`, in this process or another, has the directory open.
+///   key twice in one batch, an option out of range), or the call writes and the store
+///   was opened with `open_read_only`.
+/// - `Locked`: another `Store`, in this process or another, has the directory open (two
+///   that were opened with `open_read_only` do not exclude each other).
 /// - `Closed`: the store was closed.
 /// - `Failed`: an earlier write or sync failed in a way that leaves the file's state on
 ///   disk unknown (a failed fsync, above all: a later fsync that succeeds says nothing about
@@ -245,7 +249,7 @@ type Meta = { file: File, gen: u64, root: f.Ptr, seq: u64, count: u64, live: u64
 /// failed write left the file in an unknown state.
 type Writer = { end: u64, synced: u64, prev: u64, last_sync: i64, failed: bool }
 
-type Config = { io: vfs.Io, dir: List[u8], node_bytes: usize, inline_max: usize, salt: u64, sync: Sync, auto_compact: bool, compact_min: u64 }
+type Config = { io: vfs.Io, read_only: bool, dir: List[u8], node_bytes: usize, inline_max: usize, salt: u64, sync: Sync, auto_compact: bool, compact_min: u64 }
 
 /// An open store. A handle: binding it, passing it and capturing it in a spawned closure
 /// all give the same store.
@@ -345,11 +349,61 @@ pub(pkg) fn open_with(dir: List[u8], opts: Options, io: vfs.Io) -> Result[Store,
     // and so is the file's name: a compaction's rename may not have been synced
     vfs.sync_dir(io, dir)?
     let c = found.c
-    let cfg = Config(io, dir, head.node_bytes, head.node_bytes / 8, head.salt, opts.sync, opts.auto_compact, opts.compact_min_bytes)
+    let cfg = Config(io, false, dir, head.node_bytes, head.node_bytes / 8, head.salt, opts.sync, opts.auto_compact, opts.compact_min_bytes)
     let meta = Meta(file, 1, c.root, c.seq, c.count, c.live, end, true, 0)
     let w = Writer(end, end, found.at, time.mono_ns(), false)
     Ok(Store(Mutex.new(meta), sync.lock(w), cache, cfg, lockfile))
 }
+
+/// Opens the store in `dir` for reading only. The result is a `Store` whose reads,
+/// `snapshot`, `check`, `stats` and `close` work as usual and whose `put`, `delete`,
+/// `put_if`, `delete_if`, `write`, `sync` and `compact` return `Invalid`.
+///
+/// Nothing is written, in the file or the directory: the files are opened for reading (a
+/// read-only directory or file system is enough), nothing is created, an unfinished
+/// compaction's file stays, and where `open` would cut the file back after a crash, this
+/// reads up to the last complete write and leaves the rest where it is. Of `opts` only
+/// `cache_bytes` is used.
+///
+/// It takes a shared lock on the `LOCK` file: any number of read-only opens, in this
+/// process and in others, can have the store open together, and the store they see does
+/// not change, because `open` is refused with `Locked` while one of them is open, and
+/// this is refused with `Locked` while an `open` holds the store. A directory that `open`
+/// never made a store in (no `LOCK`, no `data`, or a `data` without a whole header) is `Io`.
+pub fn open_read_only(dir: List[u8], opts: Options) -> Result[Store, Error] uses fs, io {
+    open_read_only_with(dir, opts, vfs.real())
+}
+
+/// `open_read_only` with the file operations of `io`.
+pub(pkg) fn open_read_only_with(dir: List[u8], opts: Options, io: vfs.Io) -> Result[Store, Error] uses fs, io {
+    let lock_path = child(dir, "LOCK")
+    let path = child(dir, "data")
+    if !fs.is_dir(dir) { return Err(Io(String.from("no store: the directory does not exist"))) }
+    if !fs.exists(path) { return Err(Io(String.from("no store: the directory has no data file"))) }
+    if !fs.exists(lock_path) { return Err(Io(String.from("no store: the directory has no LOCK file"))) }
+    let lf = vfs.open(io, lock_path, fd.READ, 0)?
+    let lockfile = Mutex.new(fd.own(lf))
+    if !vfs.lock(io, lf, false)? { return Err(Locked) }
+    let n = vfs.open(io, path, fd.READ, 0)?
+    let file = file_of(n)
+    let size = vfs.size(io, n)?
+    if size < f.HEADER_LEN { return Err(Io(String.from("no store: the data file has no header yet"))) }
+    let head = match f.decode_header(tree.read_exact(io, n, 0, 64)?) {
+        Ok(h) => h
+        Err(why) => { return Err(Corrupt(String.from(why))) }
+    }
+    if head.node_bytes < 256 || head.node_bytes > 16384 { return Err(Corrupt(String.from("the header's node size is out of range"))) }
+    let cache = tree.cache(opts.cache_bytes / head.node_bytes)
+    let found = recover(tree.Source(io, n, 1, head.salt, tree.cache(0)), size)?
+    // the store ends at its last complete write, wherever the file ends
+    let end = if found.at == 0 { f.HEADER_LEN } else { found.at + f.COMMIT_LEN }
+    let c = found.c
+    let cfg = Config(io, true, dir, head.node_bytes, head.node_bytes / 8, head.salt, Never, false, 0)
+    let meta = Meta(file, 1, c.root, c.seq, c.count, c.live, end, true, 0)
+    Ok(Store(Mutex.new(meta), sync.lock(Writer(end, end, found.at, 0, false)), cache, cfg, lockfile))
+}
+
+fn read_only() -> Error { invalid("the store is open read-only") }
 
 /// How much of the unsynced end of the file `open` writes again at a time.
 const REWRITE: u64 = 1048576
@@ -691,6 +745,11 @@ impl Store {
         self.writer.modify(|inout w: Writer| -> Result[bool, Error] {
             let m = st.meta.get()
             if !m.open { return Err(Closed) }
+            if st.cfg.read_only {
+                st.meta.set(Meta(file_of(-1), m.gen, m.root, m.seq, m.count, m.live, m.size, false, m.compact_errors))
+                st.lockfile.set(fd.own(-1))
+                return Ok(true)
+            }
             // a store that failed has writes it could not sync: closing it does not say otherwise
             let r = if w.failed { Err(Failed) } else { sync_now(st, inout w) }
             st.meta.set(Meta(file_of(-1), m.gen, m.root, m.seq, m.count, m.live, m.size, false, m.compact_errors))
@@ -705,6 +764,7 @@ impl Store {
 fn sync_now(st: Store, inout w: Writer) -> Result[bool, Error] uses io, fs, clock {
     let m = st.meta.get()
     if !m.open { return Err(Closed) }
+    if st.cfg.read_only { return Err(read_only()) }
     if w.failed { return Err(Failed) }
     if w.synced == w.end { return Ok(true) }
     match vfs.sync(st.cfg.io, m.file.fd, true) {
@@ -723,6 +783,7 @@ fn sync_now(st: Store, inout w: Writer) -> Result[bool, Error] uses io, fs, cloc
 fn commit(st: Store, inout w: Writer, ops: List[Op]) -> Result[Done, Error] uses io, fs, clock {
     let m = st.meta.get()
     if !m.open { return Err(Closed) }
+    if st.cfg.read_only { return Err(read_only()) }
     if w.failed { return Err(Failed) }
     let src = source(st, m)
     // the conditions, against the state before the batch (a key is in a batch once)
@@ -826,6 +887,7 @@ fn commit(st: Store, inout w: Writer, ops: List[Op]) -> Result[Done, Error] uses
 fn compact_now(st: Store, inout w: Writer) -> Result[bool, Error] uses io, fs, clock {
     let m = st.meta.get()
     if !m.open { return Err(Closed) }
+    if st.cfg.read_only { return Err(read_only()) }
     if w.failed { return Err(Failed) }
     let tmp = child(st.cfg.dir, "data.tmp")
     let path = child(st.cfg.dir, "data")

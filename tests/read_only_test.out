@@ -1,0 +1,55 @@
+-- no store
+a directory that is not there: kv: no store: the directory does not exist
+an empty directory: kv: no store: the directory has no data file
+it was not created: 0 files
+-- reads
+entries 71, sequence 222; a full scan gives what the writer left: true
+get: the value and version of the first key: true; version of a missing key: 0
+reverse scan with a limit: 3 entries, the highest first: true
+cursor over a prefix: all of the scan's entries: true
+snapshot: 71 entries at sequence 222
+check: 71 entries, height 3
+-- writes are refused
+put: kv: the store is open read-only
+put_if: kv: the store is open read-only
+delete: kv: the store is open read-only
+delete of a key that is not there: kv: the store is open read-only
+delete_if: kv: the store is open read-only
+write of a batch that only checks: kv: the store is open read-only
+sync: kv: the store is open read-only
+compact: kv: the store is open read-only
+nothing changed: true
+close: Ok
+close again: kv: the store is closed
+get after close: kv: the store is closed
+the snapshot still reads: true
+the directory is byte for byte what it was: true
+-- the lock, two opens in one process
+two read-only opens at once: both read: true
+open while they are open: kv: the store is open elsewhere (its LOCK file is held)
+open while one of them is still open: kv: the store is open elsewhere (its LOCK file is held)
+the other still reads: true
+open after both closed: opened, 71 entries
+open_read_only while a writer has the store: kv: the store is open elsewhere (its LOCK file is held)
+open while a writer has the store: kv: the store is open elsewhere (its LOCK file is held)
+open_read_only after the writer closed: opened, 71 entries
+open after a reader was dropped without close: opened, 71 entries
+-- the lock, two processes
+nobody has the store: another process opens it read-only: opened, 71 entries; for writing: opened, 71 entries
+this process reads: another process opens it read-only: opened, 71 entries; for writing: kv: the store is open elsewhere (its LOCK file is held)
+this process writes: another process opens it read-only: kv: the store is open elsewhere (its LOCK file is held); for writing: kv: the store is open elsewhere (its LOCK file is held)
+after the writer's close, with its last write: opened, 72 entries
+-- a file that a crash left, read-only
+the store is the 50 whole writes: true; its end is the last whole write, 475 bytes before the file's: true
+check: Ok
+a second reader sees the same: true
+the directory is byte for byte what it was: true; data.tmp is still there: true
+file operations of the read-only open: 2 opens, 1 lock, 1 stat, reads; writes, truncates, syncs, renames and removes: 0
+with the files and the directory made read-only: opened, 50 entries
+a read fails during the read-only open: kv: read: Input/output error (injected)
+with short reads: true
+open after it: the store is the same true; the file was cut back: true; data.tmp was removed: true
+-- not a store, read-only
+a data file shorter than a header: kv: no store: the data file has no header yet; it is still 7 bytes: true
+a data file of other bytes: kv: the file is damaged: the file does not start with the store's magic bytes
+a data file without a LOCK file: kv: no store: the directory has no LOCK file; LOCK was not created: true

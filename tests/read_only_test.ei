@@ -1,0 +1,257 @@
+//! `open_read_only`: what it reads, what it refuses, that it writes nothing (also where
+//! `open` would cut the file back or remove a compaction's leftover), and the lock: readers
+//! share the store, a reader and a writer exclude each other, between two opens in one
+//! process and between two processes (the second process is this program run again with
+//! `probe` as its first argument: it tries one open and prints what it got).
+
+import std.bytes
+import std.env
+import std.fd
+import std.fs
+import std.proc
+import kv
+import kv.file as vfs
+import kv.tests.util as util
+
+fn b(s: str) -> List[u8] { s.bytes() }
+
+fn said[T](r: Result[T, kv.Error]) -> String {
+    match r {
+        Ok(_) => String.from("Ok")
+        Err(e) => {
+            let mut s = String.from("")
+            e.show(inout s)
+            s
+        }
+    }
+}
+
+fn opts() -> kv.Options {
+    let mut o = kv.options()
+    o.node_bytes = 256
+    o.auto_compact = false
+    o
+}
+
+/// What one open in this process gives: "opened, N entries" or the error.
+fn attempt(dir: List[u8], read_only: bool) -> String uses io, fs, clock {
+    let r = if read_only { kv.open_read_only(dir, opts()) } else { kv.open(dir, opts()) }
+    match r {
+        Ok(st) => {
+            let n = st.len().unwrap()
+            st.close().unwrap()
+            let mut s = String.from("opened, ")
+            s.append(String.from_int(n as i64))
+            s.push_str(" entries")
+            s
+        }
+        Err(e) => {
+            let mut s = String.from("")
+            e.show(inout s)
+            s
+        }
+    }
+}
+
+/// The same from a second process.
+fn other_process(dir: List[u8], read_only: bool) -> String uses io, fs, net {
+    let exe = fs.canonical(b("/proc/self/exe")).unwrap()
+    let out = proc.output(List[exe, b("probe"), if read_only { b("ro") } else { b("rw") }, dir]).unwrap()
+    let mut text = util.text(out.out)
+    // without the line's end
+    while text.len() > 0 && text.bytes()[text.len() - 1] == 10 {
+        let mut cut = text.bytes()
+        cut.pop()
+        text = util.text(cut)
+    }
+    if out.code != 0 { text.push_str(" (the process failed)") }
+    text
+}
+
+/// The directory as bytes: every file's name, length and content.
+fn picture(dir: List[u8]) -> List[u8] uses fs {
+    let mut out: List[u8] = List.new()
+    for name in fs.sort(fs.list(dir).unwrap()) {
+        out.extend(name)
+        out.push(0)
+        out.extend(fs.read(fs.join(dir, name)).unwrap())
+        out.push(0)
+    }
+    out
+}
+
+fn fill(dir: List[u8]) -> List[kv.Entry] uses io, fs, clock {
+    let st = kv.open(dir, opts()).unwrap()
+    let mut r = util.rng(3)
+    for i in 0..200 { st.put(util.key(r.below(120), 3), r.bytes(r.below(300) as usize)).unwrap() }
+    for i in 0..30 { let was = st.delete(util.key(r.below(120), 3)).unwrap() }
+    let all = st.scan(kv.all()).unwrap()
+    st.close().unwrap()
+    all
+}
+
+fn reads_and_refusals(dir: List[u8]) uses io, fs, clock {
+    print("-- no store")
+    let missing = fs.join(dir, b("missing"))
+    print("a directory that is not there: {said(kv.open_read_only(missing, opts()))}")
+    print("an empty directory: {said(kv.open_read_only(dir, opts()))}")
+    print("it was not created: {fs.list(dir).unwrap().len()} files")
+
+    print("-- reads")
+    let all = fill(dir)
+    let before = picture(dir)
+    let st = kv.open_read_only(dir, opts()).unwrap()
+    let s = st.stats().unwrap()
+    print("entries {s.entries}, sequence {s.sequence}; a full scan gives what the writer left: {st.scan(kv.all()).unwrap() == all}")
+    let first = all[0].copy()
+    let nope = b("nope")
+    let x = b("x")
+    let one = b("1")
+    let got = st.get(first.key).unwrap().unwrap()
+    print("get: the value and version of the first key: {got.value == first.value && got.version == first.version}; version of a missing key: {st.version(nope).unwrap()}")
+    let back = st.scan(kv.all().reversed().limit(3)).unwrap()
+    print("reverse scan with a limit: {back.len()} entries, the highest first: {back[0].key == all[all.len() - 1].key}")
+    let mut cur = st.cursor(kv.prefix(b("k0"))).unwrap()
+    let mut n: usize = 0
+    while let Some(e) = cur.next().unwrap() { n += 1 }
+    let want = st.scan(kv.prefix(b("k0"))).unwrap().len()
+    print("cursor over a prefix: all of the scan's entries: {n == want}")
+    let snap = st.snapshot().unwrap()
+    print("snapshot: {snap.len()} entries at sequence {snap.sequence()}")
+    let rep = st.check().unwrap()
+    print("check: {rep.entries} entries, height {rep.height}")
+
+    print("-- writes are refused")
+    print("put: {said(st.put(x, one))}")
+    print("put_if: {said(st.put_if(x, one, kv.Absent))}")
+    print("delete: {said(st.delete(first.key))}")
+    print("delete of a key that is not there: {said(st.delete(nope))}")
+    print("delete_if: {said(st.delete_if(first.key, kv.Exists))}")
+    let mut w = kv.batch()
+    w.check(first.key, kv.Exists)
+    print("write of a batch that only checks: {said(st.write(w))}")
+    print("sync: {said(st.sync())}")
+    print("compact: {said(st.compact())}")
+    print("nothing changed: {st.scan(kv.all()).unwrap() == all}")
+    print("close: {said(st.close())}")
+    print("close again: {said(st.close())}")
+    print("get after close: {said(st.get(first.key))}")
+    print("the snapshot still reads: {snap.scan(kv.all()).unwrap() == all}")
+    print("the directory is byte for byte what it was: {picture(dir) == before}")
+}
+
+fn locks(dir: List[u8]) uses io, fs, clock, net {
+    print("-- the lock, two opens in one process")
+    let all = fill(dir)
+    let r1 = kv.open_read_only(dir, opts()).unwrap()
+    let r2 = kv.open_read_only(dir, opts()).unwrap()
+    print("two read-only opens at once: both read: {r1.scan(kv.all()).unwrap() == all && r2.scan(kv.all()).unwrap() == all}")
+    print("open while they are open: {attempt(dir, false)}")
+    r1.close().unwrap()
+    print("open while one of them is still open: {attempt(dir, false)}")
+    print("the other still reads: {r2.len().unwrap() == (all.len() as u64)}")
+    r2.close().unwrap()
+    print("open after both closed: {attempt(dir, false)}")
+    let w = kv.open(dir, opts()).unwrap()
+    print("open_read_only while a writer has the store: {attempt(dir, true)}")
+    print("open while a writer has the store: {attempt(dir, false)}")
+    w.close().unwrap()
+    print("open_read_only after the writer closed: {attempt(dir, true)}")
+    // a reader that is dropped without close gives the lock back too
+    let dropped = attempt_and_drop(dir)
+    print("open after a reader was dropped without close: {attempt(dir, false)}")
+
+    print("-- the lock, two processes")
+    print("nobody has the store: another process opens it read-only: {other_process(dir, true)}; for writing: {other_process(dir, false)}")
+    let r = kv.open_read_only(dir, opts()).unwrap()
+    print("this process reads: another process opens it read-only: {other_process(dir, true)}; for writing: {other_process(dir, false)}")
+    r.close().unwrap()
+    let w2 = kv.open(dir, opts()).unwrap()
+    print("this process writes: another process opens it read-only: {other_process(dir, true)}; for writing: {other_process(dir, false)}")
+    w2.put(b("zz"), b("1")).unwrap()
+    w2.close().unwrap()
+    print("after the writer's close, with its last write: {other_process(dir, true)}")
+}
+
+fn attempt_and_drop(dir: List[u8]) -> u64 uses io, fs {
+    let st = kv.open_read_only(dir, opts()).unwrap()
+    st.len().unwrap()
+}
+
+/// After a crash: `open` would cut the file back and remove data.tmp; this does neither.
+fn after_a_crash(dir: List[u8]) uses io, fs, clock {
+    print("-- a file that a crash left, read-only")
+    let st = kv.open(dir, opts()).unwrap()
+    let mut r = util.rng(5)
+    for i in 0..50 { st.put(util.key(i as u64, 3), r.bytes(40)).unwrap() }
+    let whole = st.scan(kv.all()).unwrap()
+    let size = st.stats().unwrap().file_bytes
+    st.put(util.key(50, 3), r.bytes(600)).unwrap()
+    st.close().unwrap()
+    let data = fs.join(dir, b("data"))
+    let image = fs.read(data).unwrap()
+    // the last write torn in half, and an unfinished compaction beside it
+    let torn = image.slice(0, ((size as usize) + image.len()) / 2)
+    fs.write(data, torn).unwrap()
+    fs.write(fs.join(dir, b("data.tmp")), image.slice(0, 1000)).unwrap()
+    let before = picture(dir)
+    let io = vfs.faulty()
+    let ro = kv.open_read_only_with(dir, opts(), io).unwrap()
+    let s = ro.stats().unwrap()
+    print("the store is the 50 whole writes: {ro.scan(kv.all()).unwrap() == whole}; its end is the last whole write, {(torn.len() as u64) - s.file_bytes} bytes before the file's: {s.file_bytes == size}")
+    print("check: {said(ro.check())}")
+    let again = kv.open_read_only(dir, opts()).unwrap()
+    print("a second reader sees the same: {again.scan(kv.all()).unwrap() == whole}")
+    again.close().unwrap()
+    ro.close().unwrap()
+    let tmp = fs.join(dir, b("data.tmp"))
+    print("the directory is byte for byte what it was: {picture(dir) == before}; data.tmp is still there: {fs.exists(tmp)}")
+    let wrote = vfs.count(io, vfs.WRITE) + vfs.count(io, vfs.TRUNCATE) + vfs.count(io, vfs.SYNC) + vfs.count(io, vfs.SYNC_DIR) + vfs.count(io, vfs.RENAME) + vfs.count(io, vfs.REMOVE)
+    print("file operations of the read-only open: {vfs.count(io, vfs.OPEN)} opens, {vfs.count(io, vfs.LOCK)} lock, {vfs.count(io, vfs.STAT)} stat, reads; writes, truncates, syncs, renames and removes: {wrote}")
+
+    // files and directory without write permission
+    fs.chmod(data, 292).unwrap()
+    fs.chmod(fs.join(dir, b("LOCK")), 292).unwrap()
+    fs.chmod(dir, 365).unwrap()
+    print("with the files and the directory made read-only: {attempt(dir, true)}")
+    fs.chmod(dir, 493).unwrap()
+    fs.chmod(data, 420).unwrap()
+    fs.chmod(fs.join(dir, b("LOCK")), 420).unwrap()
+
+    // a read error is an error, and nothing more
+    let io2 = vfs.faulty()
+    vfs.inject(io2, vfs.READ, 1, vfs.FAIL, 1)
+    print("a read fails during the read-only open: {said(kv.open_read_only_with(dir, opts(), io2))}")
+    vfs.inject(io2, vfs.READ, 0, vfs.SHORT, 1000)
+    let short = kv.open_read_only_with(dir, opts(), io2).unwrap()
+    print("with short reads: {short.scan(kv.all()).unwrap() == whole}")
+    short.close().unwrap()
+
+    // the writer's open then does what the reader left
+    let w = kv.open(dir, opts()).unwrap()
+    print("open after it: the store is the same {w.scan(kv.all()).unwrap() == whole}; the file was cut back: {(fs.stat(data).unwrap().size as u64) == size}; data.tmp was removed: {!fs.exists(tmp)}")
+    w.close().unwrap()
+
+    print("-- not a store, read-only")
+    fs.write(data, b("EIDERKV")).unwrap()
+    print("a data file shorter than a header: {said(kv.open_read_only(dir, opts()))}; it is still 7 bytes: {fs.stat(data).unwrap().size == 7}")
+    let mut r8 = util.rng(8)
+    fs.write(data, r8.bytes(500)).unwrap()
+    print("a data file of other bytes: {said(kv.open_read_only(dir, opts()))}")
+    fs.remove_all(fs.join(dir, b("LOCK"))).unwrap()
+    fs.write(data, image).unwrap()
+    let lock = fs.join(dir, b("LOCK"))
+    print("a data file without a LOCK file: {said(kv.open_read_only(dir, opts()))}; LOCK was not created: {!fs.exists(lock)}")
+}
+
+fn main() uses io, fs, clock, net {
+    let args = env.args()
+    if args.len() == 4 && args[1] == b("probe") {
+        print(attempt(args[3], args[2] == b("ro")))
+        return
+    }
+    reads_and_refusals(util.fresh("read-only"))
+    locks(util.fresh("read-only"))
+    after_a_crash(util.fresh("read-only"))
+    let gone = fs.remove_all(util.fresh("read-only"))
+}
