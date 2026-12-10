@@ -160,6 +160,18 @@ fn options(dir: List[u8]) -> Result[bool, kv.Error] uses fs, io, clock {
     Ok(true)
 }
 
+fn readers(dir: List[u8]) -> Result[bool, kv.Error] uses fs, io, clock {
+    let ro = kv.open_read_only(dir, kv.options())?
+    let other = kv.open_read_only(dir, kv.options())?       // any number, in any process
+    let item = ro.get("k".bytes())?
+    let refused = ro.put("k".bytes(), "w".bytes()).is_err()  // Invalid: a read-only store does not write
+    let locked = kv.open(dir, kv.options()).is_err()         // Locked: no writer while they are open
+    other.close()?
+    ro.close()?
+    if !refused || !locked || item.is_none() { return Err(kv.Invalid(String.from("the read-only example went wrong"))) }
+    Ok(true)
+}
+
 fn run(dir: List[u8]) -> Result[bool, kv.Error] uses fs, io, clock, threads {
     basics(dir)?
     let fresh = fs.remove_all(dir)
@@ -177,7 +189,8 @@ fn run(dir: List[u8]) -> Result[bool, kv.Error] uses fs, io, clock, threads {
     pairs(st2)?
     st2.close()?
     let fresh3 = fs.remove_all(dir)
-    options(dir)
+    options(dir)?
+    readers(dir)
 }
 
 fn main() uses fs, io, clock, threads {
