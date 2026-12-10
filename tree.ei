@@ -11,7 +11,7 @@
 //!   and `audit` reads a whole tree and checks it.
 
 import std.bytes
-import std.fd
+import kv.file as vfs
 import kv.format as f
 
 /// What reading the file can fail with: the operating system refused (`Disk`), or the
@@ -85,15 +85,16 @@ fn cache_put(c: Cache, gen: u64, off: u64, rec: List[u8]) {
 
 // ---- reading records
 
-/// Where records come from: a descriptor, the generation of its file (compaction makes a
-/// new file, and the cache must not mix the two), the file's salt, and the cache.
-pub(pkg) type Source = { fd: i32, gen: u64, salt: u64, cache: Cache }
+/// Where records come from: a descriptor (and the way to it, kv.file), the generation of
+/// its file (compaction makes a new file, and the cache must not mix the two), the file's
+/// salt, and the cache.
+pub(pkg) type Source = { io: vfs.Io, fd: i32, gen: u64, salt: u64, cache: Cache }
 
 /// The `len` bytes at `off`, or fewer when the file ends before.
-pub(pkg) fn read_exact(fd: i32, off: u64, len: usize) -> Result[List[u8], Fault] uses io {
+pub(pkg) fn read_exact(io: vfs.Io, n: i32, off: u64, len: usize) -> Result[List[u8], Fault] uses io {
     let mut out: List[u8] = List.new()
     while out.len() < len {
-        match fd.read_at(fd, (len - out.len()) as i64, (off as i64) + (out.len() as i64)) {
+        match vfs.read_at(io, n, len - out.len(), off + (out.len() as u64)) {
             Ok(chunk) => {
                 if chunk.len() == 0 { return Ok(out) }
                 if out.len() == 0 { out = chunk } else { out.extend(chunk) }
@@ -105,14 +106,14 @@ pub(pkg) fn read_exact(fd: i32, off: u64, len: usize) -> Result[List[u8], Fault]
 }
 
 /// All of `data` at `off`.
-pub(pkg) fn write_exact(fd: i32, data: List[u8], off: u64) -> Result[bool, Fault] uses io {
+pub(pkg) fn write_exact(io: vfs.Io, n: i32, data: List[u8], off: u64) -> Result[bool, Fault] uses io {
     let mut done: usize = 0
     while done < data.len() {
-        let r = if done == 0 { fd.write_at(fd, data, off as i64) } else { fd.write_at(fd, data.slice(done, data.len()), (off as i64) + (done as i64)) }
+        let r = if done == 0 { vfs.write_at(io, n, data, off) } else { vfs.write_at(io, n, data.slice(done, data.len()), off + (done as u64)) }
         match r {
-            Ok(n) => {
-                if n <= 0 { return Err(Disk(String.from("write: nothing was written"))) }
-                done += n as usize
+            Ok(k) => {
+                if k == 0 { return Err(Disk(String.from("write: nothing was written"))) }
+                done += k
             }
             Err(e) => { return Err(Disk(e)) }
         }
@@ -123,7 +124,7 @@ pub(pkg) fn write_exact(fd: i32, data: List[u8], off: u64) -> Result[bool, Fault
 /// The record at `p`, checked, not through the cache.
 pub(pkg) fn read_record(s: Source, p: f.Ptr) -> Result[List[u8], Fault] uses io {
     if p.off < f.HEADER_LEN || (p.len as usize) < f.OVERHEAD { return Err(damaged("a pointer does not name a record", p.off)) }
-    let rec = read_exact(s.fd, p.off, p.len as usize)?
+    let rec = read_exact(s.io, s.fd, p.off, p.len as usize)?
     if rec.len() != (p.len as usize) { return Err(damaged("the file ends inside a record", p.off)) }
     match f.unseal(rec, p.off, s.salt) {
         Ok(_) => Ok(rec)
@@ -633,18 +634,18 @@ pub(pkg) type Level = { keys: List[List[u8]], kids: List[f.Ptr], size: usize }
 /// Writes a tree to `fd` from entries given in key order: full leaves first, each branch
 /// when the nodes below it fill it. `out` holds the records not written yet (they start at
 /// offset `pos`), so memory stays at about `FLUSH` bytes plus one node per level.
-pub(pkg) type Builder = { fd: i32, pos: u64, out: List[u8], salt: u64, target: usize, leaf: f.Node, leaf_size: usize, levels: List[Level], live: u64, count: u64 }
+pub(pkg) type Builder = { io: vfs.Io, fd: i32, pos: u64, out: List[u8], salt: u64, target: usize, leaf: f.Node, leaf_size: usize, levels: List[Level], live: u64, count: u64 }
 
 const FLUSH: usize = 1048576
 
-pub(pkg) fn builder(fd: i32, pos: u64, salt: u64, target: usize) -> Builder {
-    Builder(fd, pos, List.new(), salt, target, f.empty_leaf(), 0, List.new(), 0, 0)
+pub(pkg) fn builder(io: vfs.Io, n: i32, pos: u64, salt: u64, target: usize) -> Builder {
+    Builder(io, n, pos, List.new(), salt, target, f.empty_leaf(), 0, List.new(), 0, 0)
 }
 
 /// Writes what `out` holds.
 pub(pkg) fn flush(inout b: Builder) -> Result[bool, Fault] uses io {
     if b.out.len() > 0 {
-        write_exact(b.fd, b.out, b.pos)?
+        write_exact(b.io, b.fd, b.out, b.pos)?
         b.pos += b.out.len() as u64
         b.out = List.new()
     }

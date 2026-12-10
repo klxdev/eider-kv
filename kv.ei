@@ -24,9 +24,9 @@
 import std.bytes
 import std.fd
 import std.fs
-import std.random
 import std.sync
 import std.time
+import kv.file as vfs
 import kv.format as f
 import kv.tree
 
@@ -52,7 +52,9 @@ pub const MAX_BATCH_BYTES: usize = 16777216
 /// - `Locked`: another `Store`, in this process or another, has the directory open.
 /// - `Closed`: the store was closed.
 /// - `Failed`: an earlier write or sync failed in a way that leaves the file's state on
-///   disk unknown; the store refuses writes until it is opened again. Reads still work.
+///   disk unknown (a failed fsync, above all: a later fsync that succeeds says nothing about
+///   what the failed one left unwritten); the store refuses writes, `sync` and `compact`
+///   until it is opened again, and `close` returns `Failed` too. Reads still work.
 pub type Error =
     | Io(msg: String)
     | Corrupt(msg: String)
@@ -243,7 +245,7 @@ type Meta = { file: File, gen: u64, root: f.Ptr, seq: u64, count: u64, live: u64
 /// failed write left the file in an unknown state.
 type Writer = { end: u64, synced: u64, prev: u64, last_sync: i64, failed: bool }
 
-type Config = { dir: List[u8], node_bytes: usize, inline_max: usize, salt: u64, sync: Sync, auto_compact: bool, compact_min: u64 }
+type Config = { io: vfs.Io, dir: List[u8], node_bytes: usize, inline_max: usize, salt: u64, sync: Sync, auto_compact: bool, compact_min: u64 }
 
 /// An open store. A handle: binding it, passing it and capturing it in a spawned closure
 /// all give the same store.
@@ -264,18 +266,15 @@ pub type Report = { nodes: u64, values: u64, entries: u64, bytes: u64, height: u
 
 fn child(dir: List[u8], name: str) -> List[u8] { fs.join(dir, name.bytes()) }
 
-fn sync_dir(dir: List[u8]) -> Result[bool, Error] uses fs, io {
-    let d = fd.open(dir, fd.READ | fd.DIRECTORY, 0)?
-    let r = fd.sync(d)
-    let c = fd.close(d)
-    r?
-    Ok(true)
-}
-
 /// Opens the store in the directory `dir`, creating it when `opts.create` says so. The
 /// directory holds the file `data` and a `LOCK` file that keeps a second `open` out
 /// (`Locked`). Recovery runs here: the file is cut back to its last complete write.
 pub fn open(dir: List[u8], opts: Options) -> Result[Store, Error] uses fs, io, clock {
+    open_with(dir, opts, vfs.real())
+}
+
+/// `open` with the file operations of `io` (kv.file: the tests' way to make them fail).
+pub(pkg) fn open_with(dir: List[u8], opts: Options, io: vfs.Io) -> Result[Store, Error] uses fs, io, clock {
     if opts.node_bytes < 256 || opts.node_bytes > 16384 { return Err(invalid("node_bytes must be 256 to 16384")) }
     match opts.sync {
         Every(ms) => {
@@ -288,46 +287,72 @@ pub fn open(dir: List[u8], opts: Options) -> Result[Store, Error] uses fs, io, c
         if !opts.create { return Err(Io(String.from("no store: the directory does not exist"))) }
         fs.mkdir_all(dir)?
     }
-    let lf = fd.open(child(dir, "LOCK"), fd.READ_WRITE | fd.CREATE, 420)?
+    let lf = vfs.open(io, child(dir, "LOCK"), fd.READ_WRITE | fd.CREATE, 420)?
     // from here on the descriptor closes, and the lock goes, on every way out
     let lockfile = Mutex.new(fd.own(lf))
-    if !fd.lock(lf, true, false)? { return Err(Locked) }
+    if !vfs.lock(io, lf, true)? { return Err(Locked) }
     // an interrupted compaction leaves its unfinished file behind
-    fs.remove_all(child(dir, "data.tmp"))?
+    vfs.remove(io, child(dir, "data.tmp"))?
     let path = child(dir, "data")
     if !opts.create && !fs.exists(path) { return Err(Io(String.from("no store: the directory has no data file"))) }
-    let n = fd.open(path, fd.READ_WRITE | fd.CREATE, 420)?
+    let n = vfs.open(io, path, fd.READ_WRITE | fd.CREATE, 420)?
     let file = file_of(n)
-    let mut size = fd.stat(n)?.size as u64
+    let mut size = vfs.size(io, n)?
     let mut head = f.Header(opts.node_bytes, 0)
-    if size < f.HEADER_LEN {
+    let mut fresh = size < f.HEADER_LEN
+    if size == f.HEADER_LEN {
+        // a header of zeros: the file's creation was interrupted after the file system
+        // had recorded its length and before it had the bytes
+        fresh = true
+        for x in tree.read_exact(io, n, 0, 64)? {
+            if x != 0 { fresh = false }
+        }
+    }
+    if fresh {
         // a new file, or one whose creation was interrupted: nothing was ever written to it
-        head.salt = random.next_u64()?
-        fd.truncate(n, 0)?
-        tree.write_exact(n, f.encode_header(head.node_bytes, head.salt), 0)?
-        fd.sync(n)?
-        sync_dir(dir)?
+        head.salt = vfs.salt(io)?
+        vfs.truncate(io, n, 0)?
+        tree.write_exact(io, n, f.encode_header(head.node_bytes, head.salt), 0)?
         size = f.HEADER_LEN
     } else {
-        match f.decode_header(tree.read_exact(n, 0, 64)?) {
+        match f.decode_header(tree.read_exact(io, n, 0, 64)?) {
             Ok(h) => { head = h }
             Err(why) => { return Err(Corrupt(String.from(why))) }
         }
         if head.node_bytes < 256 || head.node_bytes > 16384 { return Err(Corrupt(String.from("the header's node size is out of range"))) }
     }
     let cache = tree.cache(opts.cache_bytes / head.node_bytes)
-    let src = tree.Source(n, 1, head.salt, tree.cache(0))
+    let src = tree.Source(io, n, 1, head.salt, tree.cache(0))
     let found = recover(src, size)?
     let end = if found.at == 0 { f.HEADER_LEN } else { found.at + f.COMMIT_LEN }
-    if end < size { fd.truncate(n, end as i64)? }
-    // what recovery kept is on disk before anything is added to it
-    fd.sync(n)?
+    if end < size { vfs.truncate(io, n, end)? }
+    // What recovery kept is on disk before anything is added to it. An fsync alone does
+    // not say so: after an fsync that failed (in an earlier open of this file, in this
+    // process or another), Linux has marked the pages it could not write as clean, reads
+    // show them, and this fsync would have nothing to write and nothing to report. So the
+    // part of the file that no successful fsync is known to cover is written again, with
+    // the bytes it has, and then synced: from the offset the last commit record names as
+    // synced when it was written, or the whole file when it has no commit record yet.
+    let mut at: u64 = if found.at == 0 { 0 } else { found.c.durable }
+    while at < end {
+        let want = if end - at > REWRITE { REWRITE } else { end - at }
+        let part = tree.read_exact(io, n, at, want as usize)?
+        if (part.len() as u64) != want { return Err(Io(String.from("the file changed while it was opened"))) }
+        tree.write_exact(io, n, part, at)?
+        at += want
+    }
+    vfs.sync(io, n, false)?
+    // and so is the file's name: a compaction's rename may not have been synced
+    vfs.sync_dir(io, dir)?
     let c = found.c
-    let cfg = Config(dir, head.node_bytes, head.node_bytes / 8, head.salt, opts.sync, opts.auto_compact, opts.compact_min_bytes)
+    let cfg = Config(io, dir, head.node_bytes, head.node_bytes / 8, head.salt, opts.sync, opts.auto_compact, opts.compact_min_bytes)
     let meta = Meta(file, 1, c.root, c.seq, c.count, c.live, end, true, 0)
     let w = Writer(end, end, found.at, time.mono_ns(), false)
     Ok(Store(Mutex.new(meta), sync.lock(w), cache, cfg, lockfile))
 }
+
+/// How much of the unsynced end of the file `open` writes again at a time.
+const REWRITE: u64 = 1048576
 
 // ---- recovery
 //
@@ -387,7 +412,7 @@ fn last_commit(src: tree.Source, limit: u64) -> Result[Found, Error] uses io {
         // end marks that end in (lo, hi]; a mark may begin up to 7 bytes before lo
         let lo = if hi - f.HEADER_LEN > SCAN { hi - SCAN } else { f.HEADER_LEN }
         let from = if lo >= f.HEADER_LEN + 7 { lo - 7 } else { f.HEADER_LEN }
-        let buf = tree.read_exact(src.fd, from, (hi - from) as usize)?
+        let buf = tree.read_exact(src.io, src.fd, from, (hi - from) as usize)?
         let mut i = buf.len()
         while i >= 8 {
             if buf[i - 1] == mark[7] && buf[i - 2] == mark[6] && buf[i - 8] == mark[0] {
@@ -409,7 +434,7 @@ fn last_commit(src: tree.Source, limit: u64) -> Result[Found, Error] uses io {
 
 /// The commit record at `at`, if there is one there and its block is whole.
 fn commit_at(src: tree.Source, at: u64) -> Result[Option[f.Commit], Error] uses io {
-    let rec = tree.read_exact(src.fd, at, f.COMMIT_LEN as usize)?
+    let rec = tree.read_exact(src.io, src.fd, at, f.COMMIT_LEN as usize)?
     let c = match f.decode_commit(rec) {
         Some(c) => c
         None => { return Ok(None) }
@@ -426,7 +451,7 @@ fn commit_at(src: tree.Source, at: u64) -> Result[Option[f.Commit], Error] uses 
         if at - pos < (f.OVERHEAD as u64) { return Ok(None) }
         if pos < buf_at || pos + 5 > buf_at + (buf.len() as u64) {
             let want = if at - pos > SCAN { SCAN } else { at - pos }
-            buf = tree.read_exact(src.fd, pos, want as usize)?
+            buf = tree.read_exact(src.io, src.fd, pos, want as usize)?
             buf_at = pos
             if buf.len() < 5 { return Ok(None) }
         }
@@ -435,7 +460,7 @@ fn commit_at(src: tree.Source, at: u64) -> Result[Option[f.Commit], Error] uses 
         let total = f.get32(buf, o + 1) + (f.OVERHEAD as u64)
         if (kind != f.LEAF && kind != f.BRANCH && kind != f.VALUE) || total > at - pos { return Ok(None) }
         if o + (total as usize) > buf.len() {
-            buf = tree.read_exact(src.fd, pos, total as usize)?
+            buf = tree.read_exact(src.io, src.fd, pos, total as usize)?
             buf_at = pos
             if (buf.len() as u64) < total { return Ok(None) }
         }
@@ -523,7 +548,7 @@ impl Cursor {
     }
 }
 
-fn source(st: Store, m: Meta) -> tree.Source { tree.Source(m.file.fd, m.gen, st.cfg.salt, st.cache) }
+fn source(st: Store, m: Meta) -> tree.Source { tree.Source(st.cfg.io, m.file.fd, m.gen, st.cfg.salt, st.cache) }
 
 fn check_op(op: Op) -> Result[usize, Error] {
     if op.key.len() > MAX_KEY { return Err(invalid("a key is longer than 4096 bytes")) }
@@ -658,13 +683,16 @@ impl Store {
     }
 
     /// Syncs, then releases the file and the lock. Every later call on the store (from any
-    /// holder of the handle) returns `Closed`; a second `close` does too.
+    /// holder of the handle) returns `Closed`; a second `close` does too. The store is
+    /// closed also when the result is an error: `Io` when the sync failed, `Failed` when
+    /// the store had failed before (there may be writes it could not sync).
     fn close(self) -> Result[bool, Error] uses io, fs, clock {
         let st = self
         self.writer.modify(|inout w: Writer| -> Result[bool, Error] {
             let m = st.meta.get()
             if !m.open { return Err(Closed) }
-            let r = if w.failed { Ok(true) } else { sync_now(st, inout w) }
+            // a store that failed has writes it could not sync: closing it does not say otherwise
+            let r = if w.failed { Err(Failed) } else { sync_now(st, inout w) }
             st.meta.set(Meta(file_of(-1), m.gen, m.root, m.seq, m.count, m.live, m.size, false, m.compact_errors))
             st.lockfile.set(fd.own(-1))
             r
@@ -679,7 +707,7 @@ fn sync_now(st: Store, inout w: Writer) -> Result[bool, Error] uses io, fs, cloc
     if !m.open { return Err(Closed) }
     if w.failed { return Err(Failed) }
     if w.synced == w.end { return Ok(true) }
-    match fd.sync_data(m.file.fd) {
+    match vfs.sync(st.cfg.io, m.file.fd, true) {
         Ok(_) => {}
         Err(e) => {
             // what the disk holds is unknown now; a later fsync that succeeds would not say
@@ -744,11 +772,11 @@ fn commit(st: Store, inout w: Writer, ops: List[Op]) -> Result[Done, Error] uses
     let at = w.end + (b.out.len() as u64)
     b.out.extend(f.encode_commit(f.Commit(seq, root, t.count, t.live, w.end, w.prev, w.synced), b.sums, at, st.cfg.salt))
     let end = w.end + (b.out.len() as u64)
-    match tree.write_exact(m.file.fd, b.out, w.end) {
+    match tree.write_exact(st.cfg.io, m.file.fd, b.out, w.end) {
         Ok(_) => {}
         Err(e) => {
             // take back what was written of the block; if that fails too, stop writing
-            match fd.truncate(m.file.fd, w.end as i64) {
+            match vfs.truncate(st.cfg.io, m.file.fd, w.end) {
                 Ok(_) => {}
                 Err(_) => { w.failed = true }
             }
@@ -762,11 +790,11 @@ fn commit(st: Store, inout w: Writer, ops: List[Op]) -> Result[Done, Error] uses
         Never => false
     }
     if due {
-        match fd.sync_data(m.file.fd) {
+        match vfs.sync(st.cfg.io, m.file.fd, true) {
             Ok(_) => {}
             Err(e) => {
                 w.failed = true
-                let undone = fd.truncate(m.file.fd, w.end as i64)
+                let undone = vfs.truncate(st.cfg.io, m.file.fd, w.end)
                 return Err(Io(e))
             }
         }
@@ -801,27 +829,28 @@ fn compact_now(st: Store, inout w: Writer) -> Result[bool, Error] uses io, fs, c
     if w.failed { return Err(Failed) }
     let tmp = child(st.cfg.dir, "data.tmp")
     let path = child(st.cfg.dir, "data")
-    let n = fd.open(tmp, fd.READ_WRITE | fd.CREATE | fd.TRUNCATE, 420)?
+    let io = st.cfg.io
+    let n = vfs.open(io, tmp, fd.READ_WRITE | fd.CREATE | fd.TRUNCATE, 420)?
     let res = rebuild(st, m, n)
     // closed before the rename: the store's descriptor for the new file is opened under
     // its final name (some network file systems lose track of a file that is renamed
     // while it is open)
-    let closed = fd.close(n)
+    let closed = vfs.close(io, n)
     let built = match res {
         Ok(c) => c
         Err(e) => {
-            let gone = fs.remove_all(tmp)
+            let gone = vfs.remove(io, tmp)
             return Err(e)
         }
     }
-    match fs.rename(tmp, path) {
+    match vfs.rename(io, tmp, path) {
         Ok(_) => {}
         Err(e) => {
-            let gone = fs.remove_all(tmp)
+            let gone = vfs.remove(io, tmp)
             return Err(Io(e))
         }
     }
-    let file = match fd.open(path, fd.READ_WRITE, 420) {
+    let file = match vfs.open(io, path, fd.READ_WRITE, 420) {
         Ok(n2) => file_of(n2)
         Err(e) => {
             // the old file has lost its name and the new one cannot be opened: reads go
@@ -836,29 +865,30 @@ fn compact_now(st: Store, inout w: Writer) -> Result[bool, Error] uses io, fs, c
     w.prev = built.at
     w.last_sync = time.mono_ns()
     st.meta.set(Meta(file, m.gen + 1, built.c.root, m.seq, m.count, built.c.live, end, true, m.compact_errors))
-    match sync_dir(st.cfg.dir) {
+    match vfs.sync_dir(io, st.cfg.dir) {
         Ok(_) => Ok(true)
         Err(e) => {
             // the new file has the name, but the rename may not survive a crash: a write
             // added now could be lost with it
             w.failed = true
-            Err(e)
+            Err(Io(e))
         }
     }
 }
 
 fn rebuild(st: Store, m: Meta, n: i32) -> Result[Found, Error] uses io, fs {
-    tree.write_exact(n, f.encode_header(st.cfg.node_bytes, st.cfg.salt), 0)?
-    let mut b = tree.builder(n, f.HEADER_LEN, st.cfg.salt, st.cfg.node_bytes)
+    let io = st.cfg.io
+    tree.write_exact(io, n, f.encode_header(st.cfg.node_bytes, st.cfg.salt), 0)?
+    let mut b = tree.builder(io, n, f.HEADER_LEN, st.cfg.salt, st.cfg.node_bytes)
     // read the old file directly: the cache is for lookups
-    let src = tree.Source(m.file.fd, m.gen, st.cfg.salt, tree.cache(0))
+    let src = tree.Source(io, m.file.fd, m.gen, st.cfg.salt, tree.cache(0))
     tree.copy_tree(src, m.root, inout b)?
     let root = tree.finish(inout b)?
     tree.flush(inout b)?
     if b.count != m.count { return Err(Corrupt(String.from("the tree does not hold the number of entries its commit names"))) }
     let at = b.pos
     let c = f.Commit(m.seq, root, b.count, b.live, at, 0, at)
-    tree.write_exact(n, f.encode_commit(c, List.new(), at, st.cfg.salt), at)?
-    fd.sync(n)?
+    tree.write_exact(io, n, f.encode_commit(c, List.new(), at, st.cfg.salt), at)?
+    vfs.sync(io, n, false)?
     Ok(Found(at, c))
 }

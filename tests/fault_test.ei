@@ -1,0 +1,472 @@
+//! I/O errors, one at a time, made by kv.file's Sim. Each case opens a store, writes and
+//! syncs the keys a and b, makes one kind of operation fail, and prints
+//!
+//! - what the caller of the store sees;
+//! - the state of the store object afterwards: whether reads work, whether a write is
+//!   accepted, which keys it shows;
+//! - what a reopen finds, in the same process (the files are as the operating system
+//!   shows them, with what it could not write to the disk still in its cache), followed by
+//!   a write and a power loss: the write, and everything the reopened store showed, must
+//!   still be there;
+//! - what a reopen finds after a power loss right after the fault, with nothing kept that
+//!   was not synced, and then with ten random choices of the unsynced changes kept: the
+//!   keys that were acknowledged as durable are there, a write that failed is there as a
+//!   whole or not at all, and `check` passes.
+
+import std.bytes
+import std.fs
+import kv
+import kv.file as vfs
+import kv.tests.util as util
+
+fn b(s: str) -> List[u8] { s.bytes() }
+
+fn said[T](r: Result[T, kv.Error]) -> String {
+    match r {
+        Ok(_) => String.from("Ok")
+        Err(e) => {
+            let mut s = String.from("Err, ")
+            e.show(inout s)
+            s
+        }
+    }
+}
+
+fn long_value(n: usize) -> List[u8] {
+    let mut r = util.rng(n as u64)
+    r.bytes(n)
+}
+
+fn names() -> List[str] { List["a", "b", "w", "x", "y", "z", "zz"] }
+
+/// The keys of NAMES the store shows, or what the scan failed with.
+fn holds(st: kv.Store) -> String uses io {
+    let mut out = String.from("")
+    for k in names() {
+        match st.get(b(k)) {
+            Ok(Some(_)) => {
+                if out.len() > 0 { out.push_str(" ") }
+                out.push_str(k)
+            }
+            Ok(None) => {}
+            Err(e) => {
+                out.push_str(" (get ")
+                out.push_str(k)
+                out.push_str(": ")
+                e.show(inout out)
+                out.push_str(")")
+            }
+        }
+    }
+    if out.len() == 0 { out.push_str("nothing") }
+    out
+}
+
+fn has(st: kv.Store, k: str) -> bool uses io {
+    match st.get(b(k)) {
+        Ok(Some(_)) => true
+        _ => false
+    }
+}
+
+/// The store object after the fault: reads, writes (a delete of a key that is not there
+/// changes nothing, and is refused by a store that has failed), the keys.
+fn state(st: kv.Store) uses io, fs, clock {
+    let reads = st.scan(kv.all()).is_ok()
+    let writes = match st.delete(b("never there")) {
+        Ok(_) => String.from("accepted")
+        Err(e) => {
+            let mut s = String.from("refused (")
+            e.show(inout s)
+            s.push_str(")")
+            s
+        }
+    }
+    print("  the store: reads work: {reads}; writes: {writes}; shows {holds(st)}")
+}
+
+fn opts(sync: kv.Sync) -> kv.Options {
+    let mut o = kv.options()
+    o.sync = sync
+    o.cache_bytes = 0
+    o.auto_compact = false
+    o.node_bytes = 256
+    o
+}
+
+/// What a case expects of a power loss: the keys that must be there, and the keys of a
+/// write that failed or was never synced, which may be there, all of them or none.
+type Life = { sure: List[str], maybe: List[str] }
+
+fn title(id: i32) -> str {
+    if id == 1 { return "1. a write fails outright" }
+    if id == 2 { return "2. a short write (half of the block is written, the call says so)" }
+    if id == 3 { return "3. the disk fills up during a batch (a short write, then ENOSPC)" }
+    if id == 4 { return "4. the disk fills up and the truncate that takes the partial block back fails too" }
+    if id == 5 { return "5. Always: a write succeeds and its fsync fails; fsync would succeed again afterwards" }
+    if id == 6 { return "6. Never: a write is acknowledged, sync() fails once; fsync would succeed again afterwards" }
+    if id == 7 { return "7. the disk fills up during a compaction" }
+    if id == 8 { return "8. the rename at the end of a compaction fails" }
+    if id == 9 { return "9. the fsync of the directory after a compaction's rename fails" }
+    if id == 10 { return "10. a read fails" }
+    if id == 11 { return "11. short reads (the next 50 reads return half of what was asked)" }
+    if id == 12 { return "12. an automatic compaction fails inside a write" }
+    if id == 13 { return "13. Every(ms): the fsync that is due at a write fails" }
+    "?"
+}
+
+fn sync_of(id: i32) -> kv.Sync {
+    if id == 6 { return kv.Never }
+    if id == 13 { return kv.Every(0) }
+    kv.Always
+}
+
+/// The case: the fault and the calls it meets. Prints when `loud`.
+fn act(id: i32, st: kv.Store, io: vfs.Io, dir: List[u8], loud: bool) -> Life uses io, fs, clock {
+    let mut life = Life(List["a", "b"], List.new())
+    if id == 1 {
+        vfs.inject(io, vfs.WRITE, 0, vfs.FAIL, 1)
+        let r = st.put(b("x"), b("1"))
+        if loud { print("  put x: {said(r)}") }
+        life.maybe.push("x")
+        let r2 = st.put(b("y"), b("1"))
+        if loud { print("  put y, the next write: {said(r2)}") }
+        if r2.is_ok() { life.sure.push("y") }
+        life.maybe = List.new()
+    }
+    if id == 2 {
+        vfs.inject(io, vfs.WRITE, 0, vfs.SHORT, 1)
+        let r = st.put(b("x"), long_value(700))
+        if loud { print("  put x: {said(r)}") }
+        if r.is_ok() { life.sure.push("x") }
+    }
+    if id == 3 {
+        vfs.inject(io, vfs.WRITE, 0, vfs.NOSPACE, 2)
+        let mut w = kv.batch()
+        w.put(b("x"), long_value(900))
+        w.put(b("y"), long_value(900))
+        let r = st.write(w)
+        if loud { print("  write of a batch (x, y): {said(r)}") }
+        life.maybe.push("x")
+        life.maybe.push("y")
+        if loud { state(st) }
+        let r2 = st.put(b("z"), b("1"))
+        if loud { print("  put z, once there is space again: {said(r2)}") }
+        if r2.is_ok() {
+            life.sure.push("z")
+            life.maybe = List.new()
+        }
+    }
+    if id == 4 {
+        vfs.inject(io, vfs.WRITE, 0, vfs.NOSPACE, 2)
+        vfs.inject(io, vfs.TRUNCATE, 0, vfs.FAIL, 1)
+        let r = st.put(b("x"), long_value(900))
+        if loud { print("  put x: {said(r)}") }
+        life.maybe.push("x")
+        let r2 = st.put(b("y"), b("1"))
+        if loud { print("  put y, with space again: {said(r2)}") }
+    }
+    if id == 5 || id == 13 {
+        vfs.inject(io, vfs.SYNC, 0, vfs.FAIL, 1)
+        let r = st.put(b("x"), b("1"))
+        if loud { print("  put x: {said(r)}") }
+        life.maybe.push("x")
+        let r2 = st.put(b("y"), b("1"))
+        if loud { print("  put y: {said(r2)}") }
+        let r3 = st.sync()
+        if loud { print("  sync(): {said(r3)}") }
+        let r4 = st.compact()
+        if loud { print("  compact(): {said(r4)}") }
+    }
+    if id == 6 {
+        // a value long enough for a record of its own: the write of zz later leaves it where it is
+        let r = st.put(b("x"), long_value(900))
+        if loud { print("  put x: {said(r)}") }
+        life.maybe.push("x")
+        vfs.inject(io, vfs.SYNC, 0, vfs.FAIL, 1)
+        let r2 = st.sync()
+        if loud { print("  sync(): {said(r2)}") }
+        let r3 = st.sync()
+        if loud { print("  sync() again: {said(r3)}") }
+    }
+    if id == 7 || id == 8 || id == 9 {
+        for i in 0..40 { st.put(b("w"), long_value(100 + (i as usize))).unwrap() }
+        st.put(b("x"), b("1")).unwrap()
+        st.sync().unwrap()
+        life.sure.push("w")
+        life.sure.push("x")
+        let before = st.stats().unwrap()
+        if id == 7 { vfs.inject(io, vfs.WRITE, 1, vfs.NOSPACE, 1000) }
+        if id == 8 { vfs.inject(io, vfs.RENAME, 0, vfs.FAIL, 1) }
+        if id == 9 { vfs.inject(io, vfs.SYNC_DIR, 0, vfs.FAIL, 1) }
+        let r = st.compact()
+        let after = st.stats().unwrap()
+        if loud {
+            print("  compact(): {said(r)}")
+            let left = fs.exists(fs.join(dir, "data.tmp".bytes()))
+            print("  the file is the one from before: {after.compactions == 0 && after.file_bytes == before.file_bytes}; data.tmp is left: {left}")
+        }
+        if id != 9 {
+            if loud { state(st) }
+            vfs.clear(io)
+            let r2 = st.compact()
+            let again = st.stats().unwrap()
+            if loud { print("  compact() without the fault: {said(r2)}; the file shrank: {again.file_bytes < before.file_bytes}") }
+        }
+    }
+    if id == 10 {
+        vfs.inject(io, vfs.READ, 0, vfs.FAIL, 1)
+        let r = st.get(b("a"))
+        if loud { print("  get a: {said(r)}") }
+        let r2 = st.get(b("a"))
+        if loud { print("  get a again: {said(r2)}") }
+        vfs.inject(io, vfs.READ, 0, vfs.FAIL, 1)
+        let r3 = st.put_if(b("x"), b("1"), kv.Absent)
+        if loud { print("  put_if x (it reads the tree first): {said(r3)}") }
+        let r4 = st.put_if(b("x"), b("1"), kv.Absent)
+        if loud { print("  put_if x again: {said(r4)}") }
+        if r4.is_ok() { life.sure.push("x") }
+        vfs.inject(io, vfs.READ, 0, vfs.FAIL, 1)
+        let r5 = st.check()
+        if loud { print("  check(): {said(r5)}") }
+        vfs.inject(io, vfs.READ, 0, vfs.FAIL, 1)
+        let r6 = st.compact()
+        if loud { print("  compact(): {said(r6)}") }
+    }
+    if id == 11 {
+        st.put(b("x"), long_value(3000)).unwrap()
+        life.sure.push("x")
+        vfs.inject(io, vfs.READ, 0, vfs.SHORT, 50)
+        let r = st.get(b("x"))
+        let same = match r {
+            Ok(Some(item)) => item.value == long_value(3000)
+            _ => false
+        }
+        if loud { print("  get x (3000 bytes): {said(r)}, the right bytes: {same}") }
+        let r2 = st.check()
+        if loud { print("  check(): {said(r2)}") }
+    }
+    if id == 12 {
+        for i in 0..40 { st.put(b("w"), long_value(100 + (i as usize))).unwrap() }
+        life.sure.push("w")
+    }
+    life
+}
+
+/// Case 12's second part, on a store opened with automatic compaction.
+fn act12(st: kv.Store, io: vfs.Io, loud: bool, inout life: Life) uses io, fs, clock {
+    vfs.inject(io, vfs.WRITE, 1, vfs.NOSPACE, 1000)
+    let r = st.put(b("x"), b("1"))
+    let s = st.stats().unwrap()
+    if loud { print("  put x (the compaction it starts finds the disk full): {said(r)}; compactions {s.compactions}, failed compactions {s.compact_errors}") }
+    if r.is_ok() { life.sure.push("x") }
+    if loud { state(st) }
+    vfs.clear(io)
+    let r2 = st.put(b("y"), b("1"))
+    let s2 = st.stats().unwrap()
+    if loud { print("  put y, with space again: {said(r2)}; compactions {s2.compactions}, failed compactions {s2.compact_errors}") }
+    if r2.is_ok() { life.sure.push("y") }
+}
+
+/// The store's first life: open, a and b, the case, the store's state, close.
+fn first(id: i32, dir: List[u8], io: vfs.Io, loud: bool) -> Life uses io, fs, clock {
+    let st = kv.open_with(dir, opts(sync_of(id)), io).unwrap()
+    st.put(b("a"), b("1")).unwrap()
+    st.put(b("b"), b("1")).unwrap()
+    st.sync().unwrap()
+    let mut life = act(id, st, io, dir, loud)
+    if id == 12 {
+        st.close().unwrap()
+        let mut o = opts(kv.Always)
+        o.auto_compact = true
+        o.compact_min_bytes = 1000
+        let st2 = kv.open_with(dir, o, io).unwrap()
+        act12(st2, io, loud, inout life)
+        vfs.clear(io)
+        let r = st2.close()
+        if loud { print("  close(): {said(r)}") }
+        return life
+    }
+    vfs.clear(io)
+    if loud { state(st) }
+    let r = st.close()
+    if loud { print("  close(): {said(r)}") }
+    life
+}
+
+/// Opens the store again and requires what `life` says; the keys it shows.
+fn again(id: i32, dir: List[u8], io: vfs.Io, life: Life, inout bad: u64) -> String uses io, fs, clock {
+    let st = match kv.open_with(dir, opts(sync_of(id)), io) {
+        Ok(s) => s
+        Err(e) => {
+            bad += 1
+            let mut s = String.from("open failed: ")
+            e.show(inout s)
+            return s
+        }
+    }
+    for k in life.sure {
+        if !has(st, k) { bad += 1 }
+    }
+    for k in names() {
+        if has(st, k) && !life.sure.contains(k) && !life.maybe.contains(k) { bad += 1 }
+    }
+    if life.maybe.len() == 2 && has(st, life.maybe[0]) != has(st, life.maybe[1]) { bad += 1 }
+    if st.check().is_err() { bad += 1 }
+    let out = holds(st)
+    st.close().unwrap()
+    out
+}
+
+/// A write to the reopened store, a power loss, and everything is still there.
+fn write_and_lose_power(id: i32, dir: List[u8], io: vfs.Io, inout bad: u64) -> String uses io, fs, clock {
+    let mut before: List[kv.Entry] = List.new()
+    let wrote = written(id, dir, io, inout before)
+    vfs.crash(io, 0)
+    let st = match kv.open_with(dir, opts(sync_of(id)), io) {
+        Ok(s) => s
+        Err(e) => {
+            bad += 1
+            let mut s = String.from("open failed: ")
+            e.show(inout s)
+            return s
+        }
+    }
+    if !wrote || st.check().is_err() { bad += 1 }
+    match st.scan(kv.all()) {
+        Ok(now) => {
+            if now != before { bad += 1 }
+        }
+        Err(_) => { bad += 1 }
+    }
+    let out = holds(st)
+    st.close().unwrap()
+    out
+}
+
+fn written(id: i32, dir: List[u8], io: vfs.Io, inout all: List[kv.Entry]) -> bool uses io, fs, clock {
+    let mut o = opts(sync_of(id))
+    o.sync = kv.Always
+    let st = match kv.open_with(dir, o, io) {
+        Ok(s) => s
+        Err(_) => { return false }
+    }
+    let ok = st.put(b("zz"), b("1")).is_ok()
+    all = st.scan(kv.all()).unwrap()
+    // no close: the power goes while the store is open
+    ok
+}
+
+fn run(id: i32) uses io, fs, clock {
+    print(title(id))
+    let mut bad: u64 = 0
+    // the fault, then a reopen in the same process
+    let dir = util.fresh("fault")
+    let io = vfs.faulty()
+    let life = first(id, dir, io, true)
+    // without a power loss nothing that was acknowledged is lost
+    let mut all = Life(life.sure.copy(), List.new())
+    if id == 6 { all.sure.push("x") } else { all.maybe = life.maybe.copy() }
+    print("  a reopen finds: {again(id, dir, io, all, inout bad)}")
+    print("  after a write of zz to it and then a power loss: {write_and_lose_power(id, dir, io, inout bad)}")
+    // the fault, then a power loss that keeps only what was synced
+    let dir2 = util.fresh("fault")
+    let io2 = vfs.faulty()
+    let life2 = first(id, dir2, io2, false)
+    vfs.crash(io2, 0)
+    print("  a power loss after the fault, then a reopen: {again(id, dir2, io2, life2, inout bad)}")
+    // and power losses that keep some of the rest
+    let mut tried = 0
+    for seed in 1..11 {
+        let dir3 = util.fresh("fault")
+        let io3 = vfs.faulty()
+        let life3 = first(id, dir3, io3, false)
+        vfs.crash(io3, (seed as u64) + (id as u64) * 100)
+        let found = again(id, dir3, io3, life3, inout bad)
+        tried += 1
+    }
+    print("  {tried} power losses that keep random parts of what was not synced: sound; wrong in this case: {bad}")
+}
+
+/// Faults while a store is opened: it is not opened, and nothing is lost.
+fn at_open() uses io, fs, clock {
+    print("14. a new store: the fsync of the new file fails")
+    let mut bad: u64 = 0
+    let dir = util.fresh("fault")
+    let io = vfs.faulty()
+    vfs.inject(io, vfs.SYNC, 0, vfs.FAIL, 1)
+    print("  open: {said(kv.open_with(dir, opts(kv.Always), io))}")
+    print("  a reopen finds: {again(1, dir, io, Life(List.new(), List.new()), inout bad)}")
+    print("  after a write of zz to it and then a power loss: {write_and_lose_power(1, dir, io, inout bad)}; wrong in this case: {bad}")
+
+    print("15. an existing store: every operation of open fails in turn")
+    let dir2 = util.fresh("fault")
+    let io2 = vfs.faulty()
+    let life = first(2, dir2, io2, false)
+    // an open without a fault takes this many operations
+    let before = vfs.ops(io2)
+    let n = match kv.open_with(dir2, opts(kv.Always), io2) {
+        Ok(st) => {
+            let k = vfs.ops(io2) - before
+            st.close().unwrap()
+            k
+        }
+        Err(_) => 0
+    }
+    let mut refused: u64 = 0
+    let mut kinds: List[u64] = List.new()
+    for k in 0..vfs.KINDS { kinds.push(0) }
+    for i in 0..n {
+        vfs.inject(io2, vfs.ANY, i, vfs.FAIL, 1)
+        match kv.open_with(dir2, opts(kv.Always), io2) {
+            Ok(st) => {
+                print("  operation {i}: the store opened")
+                bad += 1
+            }
+            Err(kv.Io(_)) => { refused += 1 }
+            Err(e) => {
+                print("  operation {i}: {e}")
+                bad += 1
+            }
+        }
+        for k in vfs.fired(io2) { kinds[k as usize] += 1 }
+        vfs.clear(io2)
+        // sometimes the power goes too
+        if i % 3 == 1 { vfs.crash(io2, i) }
+        let found = again(2, dir2, io2, life, inout bad)
+    }
+    let mut what = String.from("")
+    for k in 0..vfs.KINDS {
+        if kinds[k] > 0 {
+            if what.len() > 0 { what.push_str(", ") }
+            what.append(String.from_int(kinds[k] as i64))
+            what.push_str(" ")
+            what.push_str(vfs.kind_name(k as i32))
+        }
+    }
+    print("  {n} opens, each with one failing operation ({what}): {refused} refused with Io; after each (and a power loss after every third) the store opens with a, b and x; wrong: {bad}")
+
+    print("16. a data file of 64 zero bytes (a creation the power interrupted)")
+    let dir3 = util.fresh("fault")
+    let mut zeros: List[u8] = List.new()
+    for i in 0..64 { zeros.push(0) }
+    fs.write(fs.join(dir3, b("data")), zeros).unwrap()
+    match kv.open(dir3, opts(kv.Always)) {
+        Ok(st) => {
+            let n = st.len().unwrap()
+            let put = said(st.put("a".bytes(), "1".bytes()))
+            print("  open: Ok, {n} entries; put a: {put}")
+            st.close().unwrap()
+        }
+        Err(e) => print("  open: {e}")
+    }
+    let st = kv.open(dir3, opts(kv.Always)).unwrap()
+    print("  a reopen finds: {holds(st)}")
+    st.close().unwrap()
+}
+
+fn main() uses io, fs, clock {
+    for id in 1..14 { run(id as i32) }
+    at_open()
+    let gone = fs.remove_all(util.fresh("fault"))
+}

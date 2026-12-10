@@ -1,0 +1,139 @@
+1. a write fails outright
+  put x: Err, kv: write: Input/output error (injected)
+  put y, the next write: Ok
+  the store: reads work: true; writes: accepted; shows a b y
+  close(): Ok
+  a reopen finds: a b y
+  after a write of zz to it and then a power loss: a b y zz
+  a power loss after the fault, then a reopen: a b y
+  10 power losses that keep random parts of what was not synced: sound; wrong in this case: 0
+2. a short write (half of the block is written, the call says so)
+  put x: Ok
+  the store: reads work: true; writes: accepted; shows a b x
+  close(): Ok
+  a reopen finds: a b x
+  after a write of zz to it and then a power loss: a b x zz
+  a power loss after the fault, then a reopen: a b x
+  10 power losses that keep random parts of what was not synced: sound; wrong in this case: 0
+3. the disk fills up during a batch (a short write, then ENOSPC)
+  write of a batch (x, y): Err, kv: write: No space left on device (injected)
+  the store: reads work: true; writes: accepted; shows a b
+  put z, once there is space again: Ok
+  the store: reads work: true; writes: accepted; shows a b z
+  close(): Ok
+  a reopen finds: a b z
+  after a write of zz to it and then a power loss: a b z zz
+  a power loss after the fault, then a reopen: a b z
+  10 power losses that keep random parts of what was not synced: sound; wrong in this case: 0
+4. the disk fills up and the truncate that takes the partial block back fails too
+  put x: Err, kv: write: No space left on device (injected)
+  put y, with space again: Err, kv: an earlier write failed; open the store again
+  the store: reads work: true; writes: refused (kv: an earlier write failed; open the store again); shows a b
+  close(): Err, kv: an earlier write failed; open the store again
+  a reopen finds: a b
+  after a write of zz to it and then a power loss: a b zz
+  a power loss after the fault, then a reopen: a b
+  10 power losses that keep random parts of what was not synced: sound; wrong in this case: 0
+5. Always: a write succeeds and its fsync fails; fsync would succeed again afterwards
+  put x: Err, kv: sync: Input/output error (injected)
+  put y: Err, kv: an earlier write failed; open the store again
+  sync(): Err, kv: an earlier write failed; open the store again
+  compact(): Err, kv: an earlier write failed; open the store again
+  the store: reads work: true; writes: refused (kv: an earlier write failed; open the store again); shows a b
+  close(): Err, kv: an earlier write failed; open the store again
+  a reopen finds: a b
+  after a write of zz to it and then a power loss: a b zz
+  a power loss after the fault, then a reopen: a b
+  10 power losses that keep random parts of what was not synced: sound; wrong in this case: 0
+6. Never: a write is acknowledged, sync() fails once; fsync would succeed again afterwards
+  put x: Ok
+  sync(): Err, kv: sync: Input/output error (injected)
+  sync() again: Err, kv: an earlier write failed; open the store again
+  the store: reads work: true; writes: refused (kv: an earlier write failed; open the store again); shows a b x
+  close(): Err, kv: an earlier write failed; open the store again
+  a reopen finds: a b x
+  after a write of zz to it and then a power loss: a b x zz
+  a power loss after the fault, then a reopen: a b
+  10 power losses that keep random parts of what was not synced: sound; wrong in this case: 0
+7. the disk fills up during a compaction
+  compact(): Err, kv: write: No space left on device (injected)
+  the file is the one from before: true; data.tmp is left: false
+  the store: reads work: true; writes: accepted; shows a b w x
+  compact() without the fault: Ok; the file shrank: true
+  the store: reads work: true; writes: accepted; shows a b w x
+  close(): Ok
+  a reopen finds: a b w x
+  after a write of zz to it and then a power loss: a b w x zz
+  a power loss after the fault, then a reopen: a b w x
+  10 power losses that keep random parts of what was not synced: sound; wrong in this case: 0
+8. the rename at the end of a compaction fails
+  compact(): Err, kv: rename: Input/output error (injected)
+  the file is the one from before: true; data.tmp is left: false
+  the store: reads work: true; writes: accepted; shows a b w x
+  compact() without the fault: Ok; the file shrank: true
+  the store: reads work: true; writes: accepted; shows a b w x
+  close(): Ok
+  a reopen finds: a b w x
+  after a write of zz to it and then a power loss: a b w x zz
+  a power loss after the fault, then a reopen: a b w x
+  10 power losses that keep random parts of what was not synced: sound; wrong in this case: 0
+9. the fsync of the directory after a compaction's rename fails
+  compact(): Err, kv: sync of the directory: Input/output error (injected)
+  the file is the one from before: false; data.tmp is left: false
+  the store: reads work: true; writes: refused (kv: an earlier write failed; open the store again); shows a b w x
+  close(): Err, kv: an earlier write failed; open the store again
+  a reopen finds: a b w x
+  after a write of zz to it and then a power loss: a b w x zz
+  a power loss after the fault, then a reopen: a b w x
+  10 power losses that keep random parts of what was not synced: sound; wrong in this case: 0
+10. a read fails
+  get a: Err, kv: read: Input/output error (injected)
+  get a again: Ok
+  put_if x (it reads the tree first): Err, kv: read: Input/output error (injected)
+  put_if x again: Ok
+  check(): Err, kv: read: Input/output error (injected)
+  compact(): Err, kv: read: Input/output error (injected)
+  the store: reads work: true; writes: accepted; shows a b x
+  close(): Ok
+  a reopen finds: a b x
+  after a write of zz to it and then a power loss: a b x zz
+  a power loss after the fault, then a reopen: a b x
+  10 power losses that keep random parts of what was not synced: sound; wrong in this case: 0
+11. short reads (the next 50 reads return half of what was asked)
+  get x (3000 bytes): Ok, the right bytes: true
+  check(): Ok
+  the store: reads work: true; writes: accepted; shows a b x
+  close(): Ok
+  a reopen finds: a b x
+  after a write of zz to it and then a power loss: a b x zz
+  a power loss after the fault, then a reopen: a b x
+  10 power losses that keep random parts of what was not synced: sound; wrong in this case: 0
+12. an automatic compaction fails inside a write
+  put x (the compaction it starts finds the disk full): Ok; compactions 0, failed compactions 1
+  the store: reads work: true; writes: accepted; shows a b w x
+  put y, with space again: Ok; compactions 1, failed compactions 1
+  close(): Ok
+  a reopen finds: a b w x y
+  after a write of zz to it and then a power loss: a b w x y zz
+  a power loss after the fault, then a reopen: a b w x y
+  10 power losses that keep random parts of what was not synced: sound; wrong in this case: 0
+13. Every(ms): the fsync that is due at a write fails
+  put x: Err, kv: sync: Input/output error (injected)
+  put y: Err, kv: an earlier write failed; open the store again
+  sync(): Err, kv: an earlier write failed; open the store again
+  compact(): Err, kv: an earlier write failed; open the store again
+  the store: reads work: true; writes: refused (kv: an earlier write failed; open the store again); shows a b
+  close(): Err, kv: an earlier write failed; open the store again
+  a reopen finds: a b
+  after a write of zz to it and then a power loss: a b zz
+  a power loss after the fault, then a reopen: a b
+  10 power losses that keep random parts of what was not synced: sound; wrong in this case: 0
+14. a new store: the fsync of the new file fails
+  open: Err, kv: sync: Input/output error (injected)
+  a reopen finds: nothing
+  after a write of zz to it and then a power loss: zz; wrong in this case: 0
+15. an existing store: every operation of open fails in turn
+  13 opens, each with one failing operation (2 open, 5 read, 2 write, 1 fsync, 1 remove, 1 fsync of the directory, 1 stat, 1 lock): 13 refused with Io; after each (and a power loss after every third) the store opens with a, b and x; wrong: 0
+16. a data file of 64 zero bytes (a creation the power interrupted)
+  open: Ok, 0 entries; put a: Ok
+  a reopen finds: a

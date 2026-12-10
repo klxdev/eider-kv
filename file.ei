@@ -1,0 +1,574 @@
+//! kv.file: the store's file operations, and a way to make them fail. Internal to the
+//! package: `kv` is the API.
+//!
+//! Everything the store does to a file or a directory goes through the functions here,
+//! each with an `Io` in front. `real()` is the operating system and nothing else (one
+//! `match` per call). `faulty()` is the operating system plus a `Sim`, for the tests
+//! (tests/fault_test.ei and its neighbours): it
+//!
+//! - numbers the operations and fails the ones a test names (`inject`): an error, a short
+//!   read or write, a disk that fills up, a process that stops (`halt_after`: that
+//!   operation and every later one fails and changes nothing);
+//! - keeps, beside every file, what a power loss would leave of it. A write goes to the
+//!   real file and onto a list of unsynced changes; an fsync that succeeds moves the list
+//!   into the kept image; an fsync that fails throws the list away, as Linux does with the
+//!   pages it could not write (they are marked clean and no later fsync writes or reports
+//!   them: "fsyncgate"), so a later fsync that succeeds covers only what was written after
+//!   it. Names work the same way: a created, renamed or removed file has its new name on
+//!   disk only after the directory was synced;
+//! - `crash(io, seed)` then puts those images in place of the real files: with seed 0
+//!   exactly what was synced, with another seed also a random choice of the unsynced
+//!   changes (whole, in part, or not, each on its own) and a random number of the pending
+//!   name changes, in order.
+//!
+//! The Sim's bookkeeping is in a Mutex and does no I/O under it; the real call happens
+//! outside. A write is on the list before `write_at` returns, and an fsync covers the list
+//! as it was when `sync` was called, so the image never holds more than a real disk would
+//! be bound to hold.
+
+import std.fd
+import std.fs
+import std.random
+
+// the kinds of operations (`inject`'s `kind`; ANY: every kind)
+pub(pkg) const ANY: i32 = 0
+pub(pkg) const OPEN: i32 = 1
+pub(pkg) const READ: i32 = 2
+pub(pkg) const WRITE: i32 = 3
+pub(pkg) const SYNC: i32 = 4
+pub(pkg) const TRUNCATE: i32 = 5
+pub(pkg) const RENAME: i32 = 6
+pub(pkg) const REMOVE: i32 = 7
+pub(pkg) const SYNC_DIR: i32 = 8
+pub(pkg) const STAT: i32 = 9
+pub(pkg) const LOCK: i32 = 10
+pub(pkg) const KINDS: usize = 11
+
+// what a fault does
+/// The operation fails and does nothing.
+pub(pkg) const FAIL: i32 = 1
+/// A read or a write does half of what was asked and says so (other operations: as FAIL).
+pub(pkg) const SHORT: i32 = 2
+/// The disk is full: the first write hit does half and says so, the later ones fail
+/// (other operations: as FAIL).
+pub(pkg) const NOSPACE: i32 = 3
+const FULL: i32 = 4
+const HALTED: i32 = 9
+
+/// A fault: after `skip` operations of `kind` have passed, the next `left` of them fail
+/// the way `mode` says.
+type Fault = { kind: i32, skip: u64, mode: i32, left: u64, hits: u64 }
+
+/// A change to a file that no fsync has covered yet.
+type Pend = | Wrote(id: u64, off: u64, data: List[u8]) | Cut(id: u64, len: u64)
+
+/// A file: its name as the process sees it (`linked`: it has one), its name and bytes as
+/// a power loss would leave them (`on_disk`: it has a name there), and its unsynced changes.
+type Node = { path: List[u8], linked: bool, disk_path: List[u8], on_disk: bool, disk: List[u8], pending: List[Pend] }
+
+/// A change to the directory that no fsync of it has covered yet: 1 a new file `node`
+/// named `path`, 2 `node` removed, 3 `node` renamed to `path`, replacing `other` (-1: none).
+type DirOp = { id: u64, what: i32, node: usize, path: List[u8], other: i64 }
+
+type Sim = { nodes: List[Node], fds: Map[i32, usize], dir: List[DirOp], faults: List[Fault], ops: u64, next_id: u64, halted: bool, halt_at: u64, fired: List[i32] }
+
+/// How the store reaches its files: `sim` is `None` for the operating system alone.
+pub(pkg) type Io = { sim: Option[Mutex[Sim]] }
+
+pub(pkg) fn real() -> Io { Io(None) }
+
+pub(pkg) fn faulty() -> Io {
+    Io(Some(Mutex.new(Sim(List.new(), Map.new(), List.new(), List.new(), 0, 1, false, 0, List.new()))))
+}
+
+// ---- what the tests set and read
+
+/// After `skip` more operations of `kind`, the next `count` of them fail as `mode` says.
+pub(pkg) fn inject(io: Io, kind: i32, skip: u64, mode: i32, count: u64) {
+    match io.sim {
+        Some(m) => { m.modify(|inout s: Sim| -> bool {
+            s.faults.push(Fault(kind, skip, mode, count, 0))
+            true
+        }) }
+        None => {}
+    }
+}
+
+/// The process stops: after `n` more operations, every operation fails and changes nothing.
+pub(pkg) fn halt_after(io: Io, n: u64) {
+    match io.sim {
+        Some(m) => { m.modify(|inout s: Sim| -> bool {
+            if n == 0 { s.halted = true } else { s.halt_at = s.ops + n }
+            true
+        }) }
+        None => {}
+    }
+}
+
+/// Takes every fault and a halt away.
+pub(pkg) fn clear(io: Io) {
+    match io.sim {
+        Some(m) => { m.modify(|inout s: Sim| -> bool {
+            s.faults = List.new()
+            s.halted = false
+            s.halt_at = 0
+            true
+        }) }
+        None => {}
+    }
+}
+
+/// The number of operations so far.
+pub(pkg) fn ops(io: Io) -> u64 {
+    match io.sim {
+        Some(m) => m.modify(|inout s: Sim| -> u64 { s.ops })
+        None => 0
+    }
+}
+
+/// The kinds of the operations that faults have hit since the last call, in order (a halt
+/// is not among them).
+pub(pkg) fn fired(io: Io) -> List[i32] {
+    match io.sim {
+        Some(m) => m.modify(|inout s: Sim| -> List[i32] {
+            let out = s.fired.copy()
+            s.fired = List.new()
+            out
+        })
+        None => List.new()
+    }
+}
+
+pub(pkg) fn halted(io: Io) -> bool {
+    match io.sim {
+        Some(m) => m.modify(|inout s: Sim| -> bool { s.halted })
+        None => false
+    }
+}
+
+pub(pkg) fn kind_name(kind: i32) -> str {
+    if kind == OPEN { return "open" }
+    if kind == READ { return "read" }
+    if kind == WRITE { return "write" }
+    if kind == SYNC { return "fsync" }
+    if kind == TRUNCATE { return "truncate" }
+    if kind == RENAME { return "rename" }
+    if kind == REMOVE { return "remove" }
+    if kind == SYNC_DIR { return "fsync of the directory" }
+    if kind == STAT { return "stat" }
+    if kind == LOCK { return "lock" }
+    "any"
+}
+
+// ---- the Sim's bookkeeping (under its Mutex, no I/O)
+
+/// Counts one operation of `kind` and says what happens to it: 0 (it goes ahead), FAIL,
+/// SHORT, FULL (a write to a full disk) or HALTED.
+fn decide(inout s: Sim, kind: i32) -> i32 {
+    if s.halted { return HALTED }
+    s.ops += 1
+    if s.halt_at != 0 && s.ops >= s.halt_at {
+        s.halted = true
+        return HALTED
+    }
+    let mut how: i32 = 0
+    for i in 0..s.faults.len() {
+        if s.faults[i].kind != ANY && s.faults[i].kind != kind { continue }
+        if s.faults[i].skip > 0 {
+            s.faults[i].skip -= 1
+            continue
+        }
+        if s.faults[i].left == 0 || how != 0 { continue }
+        s.faults[i].left -= 1
+        s.faults[i].hits += 1
+        how = s.faults[i].mode
+        if how == NOSPACE { how = if kind != WRITE { FAIL } else if s.faults[i].hits == 1 { SHORT } else { FULL } }
+        if how == SHORT && kind != READ && kind != WRITE { how = FAIL }
+        s.fired.push(kind)
+    }
+    how
+}
+
+fn refused(what: str, how: i32) -> String {
+    let mut m = String.from(what)
+    if how == HALTED { m.push_str(": the process has stopped (injected)") } else { m.push_str(": Input/output error (injected)") }
+    m
+}
+
+fn find(s: Sim, path: List[u8]) -> i64 {
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].linked && s.nodes[i].path == path { return i as i64 }
+    }
+    -1
+}
+
+/// Writes `data` at `off` into the image `img` (zeros fill a gap).
+fn patch(inout img: List[u8], off: u64, data: List[u8]) {
+    let at = off as usize
+    while img.len() < at { img.push(0) }
+    for i in 0..data.len() {
+        if at + i < img.len() { img[at + i] = data[i] } else { img.push(data[i]) }
+    }
+}
+
+fn cut(inout img: List[u8], len: u64) {
+    let n = len as usize
+    if img.len() > n { img.truncate(n) }
+    while img.len() < n { img.push(0) }
+}
+
+/// The unsynced changes of node `i` up to `upto` leave the list: into the image when
+/// `keep`, else nowhere.
+fn settle(inout s: Sim, i: usize, upto: u64, keep: bool) {
+    let mut rest: List[Pend] = List.new()
+    let pend = s.nodes[i].pending.copy()
+    s.nodes[i].pending = List.new()
+    let mut img = s.nodes[i].disk.copy()
+    s.nodes[i].disk = List.new()
+    for p in pend {
+        match p {
+            Wrote(id, off, data) => {
+                if id > upto { rest.push(Wrote(id, off, data)) } else if keep { patch(inout img, off, data) }
+            }
+            Cut(id, len) => {
+                if id > upto { rest.push(Cut(id, len)) } else if keep { cut(inout img, len) }
+            }
+        }
+    }
+    s.nodes[i].disk = img
+    s.nodes[i].pending = rest
+}
+
+fn apply_dir(inout s: Sim, op: DirOp) {
+    if op.what == 2 {
+        s.nodes[op.node].on_disk = false
+        return
+    }
+    if op.other >= 0 { s.nodes[op.other as usize].on_disk = false }
+    s.nodes[op.node].disk_path = op.path
+    s.nodes[op.node].on_disk = true
+}
+
+fn next_id(inout s: Sim) -> u64 {
+    let id = s.next_id
+    s.next_id += 1
+    id
+}
+
+// ---- the operations
+
+/// Opens `path` (`flags` and `mode` as `fd.open`). The caller owns the descriptor.
+pub(pkg) fn open(io: Io, path: List[u8], flags: i32, mode: i32) -> Result[i32, String] uses fs {
+    let m = match io.sim {
+        None => { return fd.open(path, flags, mode) }
+        Some(m) => m
+    }
+    let (how, known) = m.modify(|inout s: Sim| -> (i32, i64) {
+        let h = decide(inout s, OPEN)
+        (h, find(s, path))
+    })
+    if how != 0 { return Err(refused("open", how)) }
+    // a file the Sim has not seen was made outside it: all of it counts as on disk
+    let mut there = false
+    let mut content: List[u8] = List.new()
+    if known < 0 && fs.exists(path) {
+        there = true
+        content = fs.read(path)?
+    }
+    let n = fd.open(path, flags, mode)?
+    m.modify(|inout s: Sim| -> bool {
+        let mut i = find(s, path)
+        if i < 0 {
+            s.nodes.push(Node(path, true, path, there, content, List.new()))
+            i = (s.nodes.len() - 1) as i64
+            if !there {
+                let id = next_id(inout s)
+                s.dir.push(DirOp(id, 1, i as usize, path, -1))
+            }
+        }
+        if (flags & fd.TRUNCATE) != 0 {
+            let id = next_id(inout s)
+            s.nodes[i as usize].pending.push(Cut(id, 0))
+        }
+        s.fds.insert(n, i as usize)
+        true
+    })
+    Ok(n)
+}
+
+pub(pkg) fn close(io: Io, n: i32) -> Result[bool, String] uses io {
+    match io.sim {
+        Some(m) => { m.modify(|inout s: Sim| -> bool { s.fds.remove(n) }) }
+        None => {}
+    }
+    fd.close(n)
+}
+
+/// Up to `max` bytes at `off`; empty at the end of the file.
+pub(pkg) fn read_at(io: Io, n: i32, max: usize, off: u64) -> Result[List[u8], String] uses io {
+    let m = match io.sim {
+        None => { return fd.read_at(n, max as i64, off as i64) }
+        Some(m) => m
+    }
+    let how = m.modify(|inout s: Sim| -> i32 { decide(inout s, READ) })
+    if how == FAIL || how == HALTED { return Err(refused("read", how)) }
+    let want = if how == SHORT && max > 1 { max / 2 } else { max }
+    fd.read_at(n, want as i64, off as i64)
+}
+
+/// Writes `data` at `off`; the number of bytes written, which may be fewer.
+pub(pkg) fn write_at(io: Io, n: i32, data: List[u8], off: u64) -> Result[usize, String] uses io {
+    let m = match io.sim {
+        None => {
+            let k = fd.write_at(n, data, off as i64)?
+            return Ok(if k > 0 { k as usize } else { 0 })
+        }
+        Some(m) => m
+    }
+    let how = m.modify(|inout s: Sim| -> i32 { decide(inout s, WRITE) })
+    if how == FULL { return Err(String.from("write: No space left on device (injected)")) }
+    if how == FAIL || how == HALTED { return Err(refused("write", how)) }
+    let part = if how == SHORT && data.len() > 1 { data.slice(0, data.len() / 2) } else { data }
+    let k = fd.write_at(n, part, off as i64)?
+    let done: usize = if k > 0 { k as usize } else { 0 }
+    let wrote = if done == part.len() { part } else { part.slice(0, done) }
+    m.modify(|inout s: Sim| -> bool {
+        match s.fds.get(n) {
+            Some(i) => {
+                let id = next_id(inout s)
+                s.nodes[i].pending.push(Wrote(id, off, wrote))
+            }
+            None => {}
+        }
+        true
+    })
+    Ok(done)
+}
+
+/// fsync (`data_only`: fdatasync). An error means that what was written since the last
+/// successful sync may never reach the disk, whatever a later sync says.
+pub(pkg) fn sync(io: Io, n: i32, data_only: bool) -> Result[bool, String] uses fs {
+    let m = match io.sim {
+        None => { return if data_only { fd.sync_data(n) } else { fd.sync(n) } }
+        Some(m) => m
+    }
+    let (how, node, upto) = m.modify(|inout s: Sim| -> (i32, i64, u64) {
+        let h = decide(inout s, SYNC)
+        let i = match s.fds.get(n) {
+            Some(i) => i as i64
+            None => -1
+        }
+        (h, i, s.next_id - 1)
+    })
+    if how == HALTED { return Err(refused("sync", how)) }
+    let r = if how != 0 { Err(refused("sync", how)) } else if data_only { fd.sync_data(n) } else { fd.sync(n) }
+    let ok = r.is_ok()
+    m.modify(|inout s: Sim| -> bool {
+        if node >= 0 && !(ok && s.halted) { settle(inout s, node as usize, upto, ok) }
+        true
+    })
+    r
+}
+
+pub(pkg) fn truncate(io: Io, n: i32, len: u64) -> Result[bool, String] uses fs {
+    let m = match io.sim {
+        None => { return fd.truncate(n, len as i64) }
+        Some(m) => m
+    }
+    let how = m.modify(|inout s: Sim| -> i32 { decide(inout s, TRUNCATE) })
+    if how != 0 { return Err(refused("truncate", how)) }
+    fd.truncate(n, len as i64)?
+    m.modify(|inout s: Sim| -> bool {
+        match s.fds.get(n) {
+            Some(i) => {
+                let id = next_id(inout s)
+                s.nodes[i].pending.push(Cut(id, len))
+            }
+            None => {}
+        }
+        true
+    })
+    Ok(true)
+}
+
+/// The file's length.
+pub(pkg) fn size(io: Io, n: i32) -> Result[u64, String] uses fs {
+    match io.sim {
+        Some(m) => {
+            let how = m.modify(|inout s: Sim| -> i32 { decide(inout s, STAT) })
+            if how != 0 { return Err(refused("stat", how)) }
+        }
+        None => {}
+    }
+    Ok(fd.stat(n)?.size as u64)
+}
+
+/// A lock on the whole file (flock), exclusive or shared, without waiting: false when
+/// another open file holds one that excludes it.
+pub(pkg) fn lock(io: Io, n: i32, exclusive: bool) -> Result[bool, String] uses fs {
+    match io.sim {
+        Some(m) => {
+            let how = m.modify(|inout s: Sim| -> i32 { decide(inout s, LOCK) })
+            if how != 0 { return Err(refused("lock", how)) }
+        }
+        None => {}
+    }
+    fd.lock(n, exclusive, false)
+}
+
+pub(pkg) fn rename(io: Io, from: List[u8], to: List[u8]) -> Result[bool, String] uses fs {
+    let m = match io.sim {
+        None => { return fs.rename(from, to) }
+        Some(m) => m
+    }
+    let how = m.modify(|inout s: Sim| -> i32 { decide(inout s, RENAME) })
+    if how != 0 { return Err(refused("rename", how)) }
+    fs.rename(from, to)?
+    m.modify(|inout s: Sim| -> bool {
+        let x = find(s, from)
+        let y = find(s, to)
+        if y >= 0 { s.nodes[y as usize].linked = false }
+        if x >= 0 {
+            s.nodes[x as usize].path = to
+            let id = next_id(inout s)
+            s.dir.push(DirOp(id, 3, x as usize, to, y))
+        }
+        true
+    })
+    Ok(true)
+}
+
+/// Removes the file at `path`; one that is not there is not an error.
+pub(pkg) fn remove(io: Io, path: List[u8]) -> Result[bool, String] uses fs {
+    let m = match io.sim {
+        None => { return fs.remove_all(path) }
+        Some(m) => m
+    }
+    let how = m.modify(|inout s: Sim| -> i32 { decide(inout s, REMOVE) })
+    if how != 0 { return Err(refused("remove", how)) }
+    fs.remove_all(path)?
+    m.modify(|inout s: Sim| -> bool {
+        let x = find(s, path)
+        if x >= 0 {
+            s.nodes[x as usize].linked = false
+            let id = next_id(inout s)
+            s.dir.push(DirOp(id, 2, x as usize, path, -1))
+        }
+        true
+    })
+    Ok(true)
+}
+
+/// fsync of the directory `dir`: the names of the files in it are on disk afterwards.
+pub(pkg) fn sync_dir(io: Io, dir: List[u8]) -> Result[bool, String] uses fs, io {
+    let mut upto: u64 = 0
+    match io.sim {
+        Some(m) => {
+            let (how, id) = m.modify(|inout s: Sim| -> (i32, u64) {
+                let h = decide(inout s, SYNC_DIR)
+                (h, s.next_id - 1)
+            })
+            if how != 0 { return Err(refused("sync of the directory", how)) }
+            upto = id
+        }
+        None => {}
+    }
+    let d = fd.open(dir, fd.READ | fd.DIRECTORY, 0)?
+    let r = fd.sync(d)
+    let c = fd.close(d)
+    r?
+    match io.sim {
+        Some(m) => { m.modify(|inout s: Sim| -> bool {
+            if s.halted { return false }
+            let ops = s.dir.copy()
+            s.dir = List.new()
+            for op in ops {
+                if op.id <= upto { apply_dir(inout s, op) } else { s.dir.push(op) }
+            }
+            true
+        }) }
+        None => {}
+    }
+    Ok(true)
+}
+
+/// The random number in a new file's header. The Sim gives the same numbers in every run,
+/// so a test's files, and with them the operations recovery makes, are the same each time.
+pub(pkg) fn salt(io: Io) -> Result[u64, String] uses io {
+    match io.sim {
+        Some(m) => Ok(m.modify(|inout s: Sim| -> u64 { next_id(inout s) *% 11400714785074694791 +% 1 }))
+        None => random.next_u64()
+    }
+}
+
+// ---- a power loss
+
+/// A file to put in place after a crash.
+type Left = { path: List[u8], data: List[u8] }
+
+/// What `crash` has to do to the real directory: the names to remove, the files to write.
+type Wreck = { gone: List[List[u8]], left: List[Left] }
+
+fn next(inout x: u64) -> u64 {
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    (x *% 2685821657736338717) >> 11
+}
+
+/// The machine loses power and comes back: every file the Sim knows is replaced by what
+/// the disk kept of it (the module comment says what that is for `seed` 0 and otherwise).
+/// Faults and a halt are cleared. Descriptors opened before are those of a dead process:
+/// drop the store that holds them.
+pub(pkg) fn crash(io: Io, seed: u64) uses fs {
+    let m = match io.sim {
+        None => { return }
+        Some(m) => m
+    }
+    let w = m.modify(|inout s: Sim| -> Wreck {
+        let mut x = seed *% 2654435769 +% 88172645463325252
+        let mut w = Wreck(List.new(), List.new())
+        for i in 0..s.nodes.len() {
+            if s.nodes[i].linked { w.gone.push(s.nodes[i].path) }
+            let pend = s.nodes[i].pending.copy()
+            s.nodes[i].pending = List.new()
+            if seed == 0 { continue }
+            let mut img = s.nodes[i].disk.copy()
+            s.nodes[i].disk = List.new()
+            for p in pend {
+                let c = next(inout x) % 4
+                match p {
+                    Wrote(_, off, data) => {
+                        if c == 1 || c == 2 { patch(inout img, off, data) }
+                        if c == 3 { patch(inout img, off, data.slice(0, (next(inout x) % ((data.len() as u64) + 1)) as usize)) }
+                    }
+                    Cut(_, len) => {
+                        if c != 0 { cut(inout img, len) }
+                    }
+                }
+            }
+            s.nodes[i].disk = img
+        }
+        let ops = s.dir.copy()
+        s.dir = List.new()
+        let keep: u64 = if seed == 0 { 0 } else { next(inout x) % ((ops.len() as u64) + 1) }
+        for j in 0..ops.len() {
+            if (j as u64) < keep { apply_dir(inout s, ops[j].copy()) }
+        }
+        let mut kept: List[Node] = List.new()
+        for n in s.nodes {
+            if !n.on_disk { continue }
+            w.left.push(Left(n.disk_path, n.disk))
+            kept.push(Node(n.disk_path, true, n.disk_path, true, n.disk, List.new()))
+        }
+        s.nodes = kept
+        s.fds = Map.new()
+        s.faults = List.new()
+        s.fired = List.new()
+        s.halted = false
+        s.halt_at = 0
+        w
+    })
+    for p in w.gone { let gone = fs.remove_all(p) }
+    for f in w.left { let put = fs.write(f.path, f.data) }
+}

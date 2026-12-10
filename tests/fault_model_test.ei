@@ -1,0 +1,369 @@
+//! The model test's workload with faults at random operations (kv.file's Sim).
+//!
+//! The store lives through many short episodes. In each, a fault is set to hit after a
+//! random number of file operations: an operation that fails (once or a few times in a
+//! row), a short read or write, a disk that fills up, or the process stopping. Then
+//! batches like the model test's are written, with a `sync()` or a `compact()` now and
+//! then, and the test notes what the store acknowledged. The episode ends with a close, with
+//! the process gone (the store is dropped as it is), or with a power loss that keeps only
+//! what was synced or a random part of the rest. Some reopens then meet a fault of their
+//! own, and some of those are followed by a power loss too. The next open, without a
+//! fault, must succeed, and the store must hold one of the states the acknowledgements
+//! allow:
+//!
+//! - the state after the last acknowledged write;
+//! - that state and the one write after it that returned an error other than `Conflict`,
+//!   as a whole (a write that failed may still have reached the file);
+//! - after a power loss, with `Never`: the state after an earlier acknowledged write, not
+//!   before the last one that a `sync()`, a `compact()`, a close or an open made durable.
+//!   With `Always` every acknowledged write is durable.
+//!
+//! Never part of a batch, and `check` must pass. The store object itself must show the
+//! last acknowledged state after the fault (not the write that failed). The store is then
+//! used on from the state it was found in, which is what shows that it is usable.
+
+import std.bytes
+import std.fs
+import kv
+import kv.file as vfs
+import kv.tests.util as util
+
+type Tally = {
+    episodes: u64, acked: u64, conflicts: u64, errors: u64, refusals: u64, failed_stores: u64,
+    fired: List[u64], halts: u64, closes: u64, drops: u64, strict: u64, partial: u64,
+    shaky: u64, shaky_refused: u64, shaky_power: u64,
+    found_last: u64, found_doubt: u64, found_earlier: u64, bad: u64
+}
+
+fn tally() -> Tally {
+    let mut fired: List[u64] = List.new()
+    for k in 0..vfs.KINDS { fired.push(0) }
+    Tally(0, 0, 0, 0, 0, 0, fired, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+}
+
+fn note_fired(io: vfs.Io, inout t: Tally) {
+    for k in vfs.fired(io) { t.fired[k as usize] += 1 }
+}
+
+fn pick_key(inout r: util.Rng, space: u64) -> List[u8] {
+    let n = r.below(space)
+    let mut k = util.key(n, 5)
+    if n % 7 == 0 { for i in 0..(n % 60) { k.push(120) } }
+    k
+}
+
+fn pick_value(inout r: util.Rng) -> List[u8] {
+    let c = r.below(100)
+    if c < 5 { return List.new() }
+    if c < 70 { return r.bytes(r.below(40) as usize) }
+    if c < 95 { return r.bytes(40 + (r.below(700) as usize)) }
+    r.bytes(2000 + (r.below(6000) as usize))
+}
+
+/// A batch like the model test's against the state `m` at sequence `seq`: the batch, the
+/// state it leads to, whether a condition in it does not hold, and how many keys it changes.
+type Plan = { b: kv.Batch, next: util.Model, conflict: bool, changes: u64 }
+
+fn plan(inout r: util.Rng, m: util.Model, seq: u64, space: u64) -> Plan {
+    let mut b = kv.batch()
+    let mut next = m.copy()
+    let mut conflict = false
+    let mut changes: u64 = 0
+    let n = 1 + r.below(8)
+    let mut used: List[List[u8]] = List.new()
+    for i in 0..n {
+        let k = pick_key(inout r, space)
+        if used.contains(k) { continue }
+        used.push(k)
+        let cur = m.version(k)
+        let c = r.below(100)
+        if c < 50 {
+            let v = pick_value(inout r)
+            b.put(k, v)
+            next.put(k, v, seq + 1)
+            changes += 1
+        } else if c < 72 {
+            b.delete(k)
+            if next.delete(k) { changes += 1 }
+        } else if c < 82 {
+            let v = pick_value(inout r)
+            b.put_if(k, v, kv.Version(cur))
+            next.put(k, v, seq + 1)
+            changes += 1
+        } else if c < 86 {
+            b.put_if(k, pick_value(inout r), kv.Version(cur + 1))
+            conflict = true
+        } else if c < 90 {
+            if cur == 0 { b.delete_if(k, kv.Absent) } else {
+                b.delete_if(k, kv.Exists)
+                let _ = next.delete(k)
+                changes += 1
+            }
+        } else if c < 93 {
+            b.check(k, if cur == 0 { kv.Exists } else { kv.Absent })
+            conflict = true
+        } else {
+            b.check(k, kv.Version(cur))
+        }
+    }
+    Plan(b, next, conflict, changes)
+}
+
+/// The states the store may be found in: `soft` when the machine stayed up, `hard` after a
+/// power loss. The newest comes first; `doubt`: the first one is the write that failed.
+type Ends = { soft: List[util.Model], hard: List[util.Model], doubt: bool, power: bool }
+
+fn sequence_of(m: util.Model) -> u64 {
+    let mut s: u64 = 0
+    for e in m.items {
+        if e.version > s { s = e.version }
+    }
+    s
+}
+
+/// Which of `cands` the store holds (-1: none of them).
+fn which(st: kv.Store, cands: List[util.Model]) -> i64 uses io {
+    let got = match st.scan(kv.all()) {
+        Ok(x) => x
+        Err(_) => { return -1 }
+    }
+    for i in 0..cands.len() {
+        if got == cands[i].items { return i as i64 }
+    }
+    -1
+}
+
+/// One episode: open (no fault; it must work), find the state, set the fault, work, end.
+fn life(name: str, ep: u64, dir: List[u8], io: vfs.Io, o: kv.Options, inout r: util.Rng, was: Ends, space: u64, inout t: Tally) -> Ends uses io, fs, clock {
+    let cands = if was.power { was.hard } else { was.soft }
+    let st = match kv.open_with(dir, o, io) {
+        Ok(s) => s
+        Err(e) => {
+            print("{name}, episode {ep}: the store does not open: {e}")
+            t.bad += 1
+            return was
+        }
+    }
+    let at = which(st, cands)
+    if at < 0 {
+        print("{name}, episode {ep}: the store holds none of the {cands.len()} states it may hold")
+        t.bad += 1
+        return was
+    }
+    if at == 0 && was.doubt { t.found_doubt += 1 } else if at == 0 || (at == 1 && was.doubt) { t.found_last += 1 } else { t.found_earlier += 1 }
+    match st.check() {
+        Ok(_) => {}
+        Err(e) => {
+            print("{name}, episode {ep}: check after the reopen: {e}")
+            t.bad += 1
+        }
+    }
+    if st.len().unwrap() != (cands[at as usize].items.len() as u64) { t.bad += 1 }
+    t.episodes += 1
+    // what is acknowledged from here on: states[durable] is on disk for certain
+    let mut states: List[util.Model] = List.new()
+    states.push(cands[at as usize].copy())
+    let mut durable: usize = 0
+    let mut doubt: Option[util.Model] = None
+    let mut seq = st.sequence().unwrap()
+    let always = match o.sync {
+        kv.Always => true
+        _ => false
+    }
+    // the fault
+    let c = r.below(10)
+    let mut halting = false
+    if c < 3 {
+        vfs.inject(io, vfs.ANY, r.below(60), 1 + (r.below(3) as i32), 1 + r.below(3))
+    } else if c < 6 {
+        // one kind of operation: reads are most of the operations, and the others matter more
+        let kinds = List[vfs.WRITE, vfs.SYNC, vfs.TRUNCATE, vfs.RENAME, vfs.SYNC_DIR, vfs.WRITE, vfs.SYNC, vfs.OPEN]
+        vfs.inject(io, kinds[r.below(8) as usize], r.below(5), 1 + (r.below(3) as i32), 1 + r.below(3))
+    } else if c < 8 {
+        vfs.halt_after(io, 1 + r.below(60))
+        halting = true
+    } else if c < 9 {
+        vfs.inject(io, vfs.ANY, r.below(40), 1 + (r.below(3) as i32), 1)
+        vfs.inject(io, vfs.ANY, r.below(80), 1 + (r.below(3) as i32), 1 + r.below(2))
+    }
+    // the work
+    let rounds = 1 + r.below(14)
+    for round in 0..rounds {
+        let last = states.len() - 1
+        let what = r.below(24)
+        if what == 0 {
+            if st.sync().is_ok() { durable = last }
+            continue
+        }
+        if what < 4 {
+            if st.compact().is_ok() { durable = last }
+            continue
+        }
+        let p = plan(inout r, states[last], seq, space)
+        match st.write(p.b) {
+            Ok(ver) => {
+                if p.conflict { t.bad += 1 }
+                let want = if p.changes > 0 { seq + 1 } else { seq }
+                if ver != want { t.bad += 1 }
+                if p.changes > 0 {
+                    states.push(p.next)
+                    seq += 1
+                    if always { durable = states.len() - 1 }
+                }
+                doubt = None
+                t.acked += 1
+            }
+            Err(kv.Conflict(_, _)) => {
+                if !p.conflict { t.bad += 1 }
+                t.conflicts += 1
+            }
+            Err(kv.Io(_)) => {
+                // it may have reached the file, as a whole
+                doubt = if !p.conflict && p.changes > 0 { Some(p.next) } else { None }
+                t.errors += 1
+            }
+            Err(kv.Failed) => { t.refusals += 1 }
+            Err(e) => {
+                print("{name}, episode {ep}: a write returned {e}")
+                t.bad += 1
+            }
+        }
+    }
+    note_fired(io, inout t)
+    let halted = vfs.halted(io)
+    if halted { t.halts += 1 } else { vfs.clear(io) }
+    let last = states.len() - 1
+    // the store object shows the last acknowledged state, whatever failed
+    if !halted {
+        if !util.same(st, states[last]) {
+            print("{name}, episode {ep}: after the fault the store does not show the last acknowledged state")
+            t.bad += 1
+        }
+        if st.check().is_err() { t.bad += 1 }
+        match st.delete("never there".bytes()) {
+            Ok(_) => {}
+            Err(kv.Failed) => { t.failed_stores += 1 }
+            Err(e) => {
+                print("{name}, episode {ep}: the store's state: {e}")
+                t.bad += 1
+            }
+        }
+    }
+    // the end
+    let mut power = false
+    let how = if halted { 1 + r.below(3) } else { r.below(4) }
+    if how == 0 {
+        if st.close().is_ok() { durable = last }
+        t.closes += 1
+    } else if how == 1 {
+        t.drops += 1
+    } else if how == 2 {
+        vfs.crash(io, 0)
+        power = true
+        t.strict += 1
+    } else {
+        vfs.crash(io, 1 + r.below(1000000))
+        power = true
+        t.partial += 1
+    }
+    // a process that stopped is gone now
+    vfs.clear(io)
+    let mut ends = Ends(List.new(), List.new(), false, power)
+    match doubt {
+        Some(d) => {
+            ends.soft.push(d.copy())
+            ends.hard.push(d)
+            ends.doubt = true
+        }
+        None => {}
+    }
+    ends.soft.push(states[last].copy())
+    let mut i = last + 1
+    while i > durable {
+        i -= 1
+        ends.hard.push(states[i].copy())
+    }
+    ends
+}
+
+/// A reopen that meets a fault, sometimes followed by a power loss. The store may open
+/// (the fault came late, or was a short read) or be refused with `Io`.
+fn shaky(name: str, ep: u64, dir: List[u8], io: vfs.Io, o: kv.Options, inout r: util.Rng, was: Ends, inout t: Tally) -> Ends uses io, fs, clock {
+    t.shaky += 1
+    vfs.inject(io, vfs.ANY, r.below(16), 1 + (r.below(3) as i32), 1 + r.below(2))
+    let mut ends = was.copy()
+    match kv.open_with(dir, o, io) {
+        Ok(st) => {
+            let cands = if was.power { was.hard } else { was.soft }
+            // look at it without the fault
+            vfs.clear(io)
+            let at2 = which(st, cands)
+            if at2 < 0 {
+                print("{name}, episode {ep}: a reopen with a fault holds none of the states it may hold")
+                t.bad += 1
+            } else {
+                // what an open returns is on disk
+                let found = cands[at2 as usize].copy()
+                ends = Ends(List[found.copy()], List[found], false, false)
+            }
+        }
+        Err(kv.Io(_)) => { t.shaky_refused += 1 }
+        Err(e) => {
+            print("{name}, episode {ep}: a reopen with a fault: {e}")
+            t.bad += 1
+        }
+    }
+    note_fired(io, inout t)
+    vfs.clear(io)
+    if r.below(3) == 0 {
+        vfs.crash(io, r.below(1000000))
+        ends.power = true
+        t.shaky_power += 1
+    }
+    ends
+}
+
+fn run(name: str, seed: u64, episodes: u64, sync: kv.Sync, node_bytes: usize, space: u64) uses io, fs, clock {
+    let dir = util.fresh(name)
+    let io = vfs.faulty()
+    let mut o = kv.options()
+    o.sync = sync
+    o.node_bytes = node_bytes
+    o.cache_bytes = 4096
+    o.compact_min_bytes = 40000
+    let mut r = util.rng(seed)
+    let mut t = tally()
+    let mut ends = Ends(List[util.model()], List[util.model()], false, false)
+    let mut top: usize = 0
+    for ep in 0..episodes {
+        if r.below(4) == 0 { ends = shaky(name, ep, dir, io, o, inout r, ends, inout t) }
+        ends = life(name, ep, dir, io, o, inout r, ends, space, inout t)
+        let n = ends.soft[ends.soft.len() - 1].items.len()
+        if n > top { top = n }
+    }
+    // the end: one more open, a full comparison
+    let last = life(name, episodes, dir, io, o, inout r, ends, space, inout t)
+    let mut what = String.from("")
+    for k in 0..vfs.KINDS {
+        if t.fired[k] > 0 {
+            if what.len() > 0 { what.push_str(", ") }
+            what.append(String.from_int(t.fired[k] as i64))
+            what.push_str(" ")
+            what.push_str(vfs.kind_name(k as i32))
+        }
+    }
+    print("{name}: {t.episodes} episodes; {t.acked} writes acknowledged, {t.conflicts} conflicts, {t.errors} failed with Io, {t.refusals} refused by a failed store")
+    print("  operations that faults hit: {what}; the process stopped in {t.halts} episodes; {t.failed_stores} stores were left failed")
+    print("  ends: {t.closes} closes, {t.drops} processes gone, {t.strict} power losses that kept what was synced, {t.partial} that kept random parts of the rest")
+    print("  reopens with a fault: {t.shaky}, {t.shaky_refused} refused with Io, {t.shaky_power} followed by a power loss")
+    print("  found at the next open: the last acknowledged state {t.found_last} times, with the write that failed {t.found_doubt}, an earlier state (unsynced writes lost) {t.found_earlier}; most entries {top}")
+    print("  wrong: {t.bad}")
+    let gone = fs.remove_all(dir)
+}
+
+fn main() uses io, fs, clock {
+    run("faults-always", 1, 500, kv.Always, 256, 300)
+    run("faults-never", 2, 500, kv.Never, 256, 300)
+    run("faults-always-default-nodes", 3, 300, kv.Always, 4096, 2000)
+    run("faults-never-few-keys", 4, 300, kv.Never, 512, 12)
+}

@@ -1,0 +1,24 @@
+faults-always: 501 episodes; 1626 writes acknowledged, 582 conflicts, 654 failed with Io, 280 refused by a failed store
+  operations that faults hit: 29 open, 286 read, 108 write, 43 fsync, 17 truncate, 7 rename, 31 remove, 7 fsync of the directory, 5 stat, 7 lock; the process stopped in 100 episodes; 45 stores were left failed
+  ends: 97 closes, 127 processes gone, 153 power losses that kept what was synced, 124 that kept random parts of the rest
+  reopens with a fault: 118, 77 refused with Io, 40 followed by a power loss
+  found at the next open: the last acknowledged state 496 times, with the write that failed 5, an earlier state (unsynced writes lost) 0; most entries 226
+  wrong: 0
+faults-never: 501 episodes; 1717 writes acknowledged, 676 conflicts, 447 failed with Io, 117 refused by a failed store
+  operations that faults hit: 33 open, 327 read, 90 write, 21 fsync, 3 truncate, 2 rename, 40 remove, 6 fsync of the directory, 6 stat, 7 lock; the process stopped in 74 episodes; 17 stores were left failed
+  ends: 102 closes, 137 processes gone, 142 power losses that kept what was synced, 120 that kept random parts of the rest
+  reopens with a fault: 126, 89 refused with Io, 44 followed by a power loss
+  found at the next open: the last acknowledged state 344 times, with the write that failed 0, an earlier state (unsynced writes lost) 157; most entries 223
+  wrong: 0
+faults-always-default-nodes: 301 episodes; 1103 writes acknowledged, 440 conflicts, 242 failed with Io, 161 refused by a failed store
+  operations that faults hit: 14 open, 149 read, 67 write, 39 fsync, 6 truncate, 1 rename, 23 remove, 8 fsync of the directory, 4 stat, 8 lock; the process stopped in 46 episodes; 32 stores were left failed
+  ends: 50 closes, 97 processes gone, 76 power losses that kept what was synced, 78 that kept random parts of the rest
+  reopens with a fault: 94, 59 refused with Io, 33 followed by a power loss
+  found at the next open: the last acknowledged state 298 times, with the write that failed 3, an earlier state (unsynced writes lost) 0; most entries 1254
+  wrong: 0
+faults-never-few-keys: 301 episodes; 1321 writes acknowledged, 395 conflicts, 59 failed with Io, 93 refused by a failed store
+  operations that faults hit: 15 open, 77 read, 63 write, 17 fsync, 1 truncate, 6 rename, 9 remove, 7 fsync of the directory, 1 stat, 4 lock; the process stopped in 19 episodes; 13 stores were left failed
+  ends: 60 closes, 89 processes gone, 78 power losses that kept what was synced, 74 that kept random parts of the rest
+  reopens with a fault: 71, 47 refused with Io, 23 followed by a power loss
+  found at the next open: the last acknowledged state 198 times, with the write that failed 0, an earlier state (unsynced writes lost) 103; most entries 12
+  wrong: 0
