@@ -1,0 +1,329 @@
+//! Transactions against a model: a deterministic pseudo-random interleaving of up to six
+//! open transactions of both isolation levels, writes made past them (single puts,
+//! deletes, batches), compactions and reopens, on one task.
+//!
+//! The model is the committed state (a sorted List) and, for every open transaction, the
+//! state it began on, the view its own writes make of it, and a log of what it read from
+//! the store. Checked:
+//!
+//! - every `get`, `version` and `scan` of a transaction returns what its view holds: the
+//!   state of its beginning with its own puts (version `PENDING`) and deletes, whatever
+//!   was committed meanwhile;
+//! - a commit returns `Conflict` exactly when the level's rule says so, worked out from
+//!   the model alone. `Serializable`: a key that a `get` or `version` read from the store
+//!   has another version now, or a scan (up to its limit plus the transaction's own writes
+//!   in its range at that time) would find other keys or versions. `SnapshotIsolation`: a
+//!   key the transaction writes has another version than at its beginning;
+//! - when a `Serializable` transaction with writes commits, every read in its log, made
+//!   again on the committed state of that moment (with its own writes as they were at the
+//!   read), gives what it gave then: the transaction is equivalent to one that ran alone
+//!   at its commit;
+//! - a commit applies all of the transaction's writes as one version, a conflict or a
+//!   rollback none of them: the store is compared with the model after every commit,
+//!   wholly at intervals, with `check()`.
+
+import std.bytes
+import std.fs
+import kv
+import kv.tests.util as util
+
+/// A read of the store by a transaction: a `get` (`item`), or a scan (`q`, the view the
+/// transaction had then, the number of its own writes in the range, and the result).
+type Read = | Got(key: List[u8], item: Option[kv.Item]) | Scanned(q: kv.Query, view: util.Model, own: usize, got: List[kv.Entry])
+
+type Open = { t: kv.Txn, level: kv.Isolation, base: util.Model, view: util.Model, mine: List[List[u8]], reads: List[Read], seq: u64 }
+
+type Tally = {
+    begun: u64, gets: u64, scans: u64, writes: u64, past: u64,
+    ser_ok: u64, ser_conflict: u64, si_ok: u64, si_conflict: u64, read_only: u64, rolled: u64,
+    skew: u64, compactions: u64, reopens: u64, checks: u64, bad: u64
+}
+
+fn pick_key(inout r: util.Rng, space: u64) -> List[u8] {
+    let n = r.below(space)
+    let mut k = util.key(n, 4)
+    if n % 7 == 0 { for i in 0..(n % 40) { k.push(120) } }
+    k
+}
+
+fn pick_value(inout r: util.Rng) -> List[u8] {
+    let c = r.below(100)
+    if c < 5 { return List.new() }
+    if c < 75 { return r.bytes(r.below(30) as usize) }
+    if c < 97 { return r.bytes(40 + (r.below(300) as usize)) }
+    r.bytes(2000 + (r.below(3000) as usize))
+}
+
+fn pick_query(inout r: util.Rng, space: u64) -> kv.Query {
+    let c = r.below(5)
+    let mut q = kv.all()
+    if c == 1 { q = kv.from(pick_key(inout r, space)) }
+    if c == 2 {
+        let a = pick_key(inout r, space)
+        let b = pick_key(inout r, space)
+        q = if bytes.compare(a, b) <= 0 { kv.range(a, b) } else { kv.range(b, a) }
+    }
+    if c == 3 { q = kv.prefix(util.key(r.below(space / 10 + 1), 3)) }
+    if c == 4 { q = kv.range(pick_key(inout r, space), pick_key(inout r, space)) }
+    if r.below(2) == 0 { q = q.reversed() }
+    if r.below(3) > 0 { q = q.limit(r.below(12) as usize) }
+    q
+}
+
+fn in_range(q: kv.Query, k: List[u8]) -> bool {
+    bytes.compare(k, q.lo) >= 0 && (!q.bounded || bytes.compare(k, q.hi) < 0)
+}
+
+/// The keys and versions a scan of `m` with `q` and `more` entries past its limit finds.
+fn outline(m: util.Model, q: kv.Query, more: usize) -> List[kv.Entry] {
+    let es = m.scan(if q.max > 18446744073709551615 - more { q } else { q.limit(q.max + more) })
+    let mut out: List[kv.Entry] = List.new()
+    for e in es { out.push(kv.Entry(e.key, List.new(), e.version)) }
+    out
+}
+
+/// Whether the rule of `o`'s level refuses its commit on the committed state `m`.
+fn must_conflict(o: Open, m: util.Model) -> bool {
+    match o.level {
+        kv.SnapshotIsolation => {
+            for k in o.mine {
+                if m.version(k) != o.base.version(k) { return true }
+            }
+            false
+        }
+        kv.Serializable => {
+            for rd in o.reads {
+                match rd {
+                    Got(k, _) => {
+                        if m.version(k) != o.base.version(k) { return true }
+                    }
+                    Scanned(q, _, own, _) => {
+                        if q.max > 0 && outline(m, q, own) != outline(o.base, q, own) { return true }
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+/// The view a transaction has: `m` with the writes that `view` shows against `base`.
+fn overlay(m: util.Model, base: util.Model, view: util.Model, mine: List[List[u8]]) -> util.Model {
+    let mut out = m.copy()
+    for k in mine {
+        match view.get(k) {
+            Some(it) => out.put(k, it.value, it.version)
+            None => { let gone = out.delete(k) }
+        }
+    }
+    out
+}
+
+/// Whether every read of `o`, made on the committed state `m`, gives what it gave.
+fn reads_hold(o: Open, m: util.Model) -> bool {
+    for rd in o.reads {
+        match rd {
+            Got(k, item) => {
+                if m.get(k) != item { return false }
+            }
+            Scanned(q, view, _, got) => {
+                // the view of that moment: its own writes are the entries that differ from the base
+                let mut then = m.copy()
+                for k in o.mine {
+                    let v = view.get(k)
+                    let was = o.base.get(k)
+                    if v != was {
+                        match v {
+                            Some(it) => then.put(k, it.value, it.version)
+                            None => { let gone = then.delete(k) }
+                        }
+                    }
+                }
+                if then.scan(q) != got { return false }
+            }
+        }
+    }
+    true
+}
+
+fn run(name: str, seed: u64, steps: u64, space: u64, sync: kv.Sync, node_bytes: usize) uses io, fs, clock {
+    let dir = util.fresh(name)
+    let mut opts = kv.options()
+    opts.node_bytes = node_bytes
+    opts.cache_bytes = 16384
+    opts.sync = sync
+    opts.compact_min_bytes = 60000
+    let mut st = kv.open(dir, opts).unwrap()
+    let mut m = util.model()
+    let mut seq: u64 = 0
+    let mut r = util.rng(seed)
+    let mut t = Tally(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+    let mut open: List[Open] = List.new()
+    for step in 0..steps {
+        let c = r.below(100)
+        if c < 14 || open.len() == 0 {
+            if open.len() < 6 {
+                let level = if r.below(2) == 0 { kv.Serializable } else { kv.SnapshotIsolation }
+                let tx = st.begin_with(level).unwrap()
+                if tx.sequence() != seq { t.bad += 1 }
+                open.push(Open(tx, level, m.copy(), m.copy(), List.new(), List.new(), seq))
+                t.begun += 1
+            }
+            continue
+        }
+        let i = r.below(open.len() as u64) as usize
+        if c < 34 {
+            // get or version
+            let k = pick_key(inout r, space)
+            let own = open[i].mine.contains(k)
+            if r.below(4) == 0 {
+                if open[i].t.version(k).unwrap() != open[i].view.version(k) { t.bad += 1 }
+                if !own { open[i].reads.push(Got(k, open[i].base.get(k))) }
+            } else {
+                let got = open[i].t.get(k).unwrap()
+                if got != open[i].view.get(k) { t.bad += 1 }
+                if !own { open[i].reads.push(Got(k, got)) }
+            }
+            t.gets += 1
+        } else if c < 44 {
+            let q = pick_query(inout r, space)
+            let got = open[i].t.scan(q).unwrap()
+            if got != open[i].view.scan(q) { t.bad += 1 }
+            let mut own: usize = 0
+            for k in open[i].mine {
+                if in_range(q, k) { own += 1 }
+            }
+            open[i].reads.push(Scanned(q, open[i].view.copy(), own, got))
+            t.scans += 1
+        } else if c < 66 {
+            // a put or a delete in the transaction
+            let k = pick_key(inout r, space)
+            if r.below(10) < 7 {
+                let v = pick_value(inout r)
+                let done = open[i].t.put(k, v).unwrap()
+                open[i].view.put(k, v, kv.PENDING)
+            } else {
+                let done = open[i].t.delete(k).unwrap()
+                let gone = open[i].view.delete(k)
+            }
+            if !open[i].mine.contains(k) { open[i].mine.push(k) }
+            t.writes += 1
+        } else if c < 78 {
+            // a write past the transactions
+            let k = pick_key(inout r, space)
+            let d = r.below(10)
+            if d < 6 {
+                let v = pick_value(inout r)
+                seq = st.put(k, v).unwrap()
+                m.put(k, v, seq)
+            } else if d < 8 {
+                if st.delete(k).unwrap() != m.delete(k) { t.bad += 1 }
+                seq = st.sequence().unwrap()
+            } else {
+                let k2 = pick_key(inout r, space)
+                if k2 != k {
+                    let mut b = kv.batch()
+                    let v = pick_value(inout r)
+                    b.put(k, v)
+                    b.put(k2, v)
+                    seq = st.write(b).unwrap()
+                    m.put(k, v, seq)
+                    m.put(k2, v, seq)
+                }
+            }
+            t.past += 1
+        } else if c < 95 {
+            // commit
+            let ser = match open[i].level {
+                kv.Serializable => true
+                kv.SnapshotIsolation => false
+            }
+            let writes = open[i].mine.len() > 0
+            let want_conflict = writes && must_conflict(open[i], m)
+            match open[i].t.commit() {
+                Ok(ver) => {
+                    if want_conflict { t.bad += 1 }
+                    if !writes {
+                        if ver != open[i].seq { t.bad += 1 }
+                        t.read_only += 1
+                    } else {
+                        if ser && !reads_hold(open[i], m) { t.bad += 1 }
+                        // a SnapshotIsolation commit whose reads no longer hold: allowed, and counted
+                        if !ser && !reads_hold(open[i], m) { t.skew += 1 }
+                        let mut changes = 0
+                        for k in open[i].mine {
+                            match open[i].view.get(k) {
+                                Some(it) => {
+                                    m.put(k, it.value, seq + 1)
+                                    changes += 1
+                                }
+                                None => {
+                                    if m.delete(k) { changes += 1 }
+                                }
+                            }
+                        }
+                        if changes > 0 { seq += 1 }
+                        if ver != seq { t.bad += 1 }
+                        if ser { t.ser_ok += 1 } else { t.si_ok += 1 }
+                    }
+                }
+                Err(kv.Conflict(_, _)) => {
+                    if !want_conflict { t.bad += 1 }
+                    if ser { t.ser_conflict += 1 } else { t.si_conflict += 1 }
+                }
+                Err(e) => {
+                    print("{name}, step {step}: commit: {e}")
+                    t.bad += 1
+                }
+            }
+            open.remove(i)
+            if st.sequence().unwrap() != seq { t.bad += 1 }
+            // the store after every commit, by a few lookups; wholly now and then
+            for j in 0..3 {
+                let k = pick_key(inout r, space)
+                if st.get(k).unwrap() != m.get(k) { t.bad += 1 }
+            }
+        } else if c < 98 {
+            open[i].t.rollback()
+            if open[i].t.commit().is_ok() { t.bad += 1 }
+            open.remove(i)
+            t.rolled += 1
+        } else {
+            st.compact().unwrap()
+            t.compactions += 1
+        }
+        if step % 97 == 96 {
+            if !util.same(st, m) { t.bad += 1 }
+            if st.check().is_err() { t.bad += 1 }
+            t.checks += 1
+        }
+        if step % 1500 == 1499 {
+            // the open transactions end with the store
+            for j in 0..open.len() {
+                open[j].t.rollback()
+                t.rolled += 1
+            }
+            open = List.new()
+            st.close().unwrap()
+            st = kv.open(dir, opts).unwrap()
+            t.reopens += 1
+            if !util.same(st, m) { t.bad += 1 }
+        }
+    }
+    if !util.same(st, m) { t.bad += 1 }
+    if st.check().is_err() { t.bad += 1 }
+    let stats = st.stats().unwrap()
+    print("{name}: {t.begun} transactions, {t.gets} gets, {t.scans} scans and {t.writes} writes in them, {t.past} writes past them")
+    print("  Serializable: {t.ser_ok} committed, {t.ser_conflict} conflicts; SnapshotIsolation: {t.si_ok} committed ({t.skew} of them with reads that no longer held), {t.si_conflict} conflicts")
+    print("  without writes: {t.read_only}; rolled back: {t.rolled}; {t.checks} full comparisons, {t.compactions} compactions, {t.reopens} reopens; at the end {stats.entries} entries, sequence {stats.sequence}")
+    print("  wrong: {t.bad}")
+    st.close().unwrap()
+    let gone = fs.remove_all(dir)
+}
+
+fn main() uses io, fs, clock {
+    run("txn-model-few-keys", 1, 12000, 24, kv.Never, 256)
+    run("txn-model-small-nodes", 2, 12000, 300, kv.Never, 256)
+    run("txn-model-default", 3, 8000, 2000, kv.Never, 4096)
+    run("txn-model-always", 4, 3000, 60, kv.Always, 512)
+}

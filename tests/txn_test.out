@@ -1,0 +1,70 @@
+1. begin, put, get, commit
+  the transaction reads sequence 1
+  get a: 1 (version 1)
+  put a, put b, delete c: Ok, Ok, Ok
+  the transaction's get a: 2 (version pending); b: new (version pending); version of b: pending
+  the store's get a: 1 (version 1); b: absent; sequence 1
+  commit: Ok, version 2
+  the store's get a: 2 (version 2); b: new (version 2); sequence 2
+  after the commit: get Err, kv: the transaction has ended; put Err, kv: the transaction has ended; scan Err, kv: the transaction has ended; commit Err, kv: the transaction has ended
+2. rollback
+  in the transaction: a gone (version pending), b absent
+  after the rollback the store has: a=2@2 b=new@2; sequence 2
+  the transaction: get Err, kv: the transaction has ended; commit Err, kv: the transaction has ended
+3. a transaction without writes, and one whose writes change nothing
+  read a, a is changed by someone else, commit: Ok, sequence 2 (its snapshot's; the store is at 3)
+  delete of an absent key, commit: Ok, sequence 3; the store is at 3
+4. scans see the transaction's own writes
+  deleted a2, put a25, a4, a0, deleted a9 (absent)
+  all:        a0=new@pending a1=old@1 a25=new@pending a3=old@3 a4=new@pending a5=old@5 b1=old@6
+  prefix a:   a0=new@pending a1=old@1 a25=new@pending a3=old@3 a4=new@pending a5=old@5
+  reversed:   b1=old@6 a5=old@5 a4=new@pending a3=old@3 a25=new@pending a1=old@1 a0=new@pending
+  limit 3:    a0=new@pending a1=old@1 a25=new@pending
+  last 3:     b1=old@6 a5=old@5 a4=new@pending
+  a2 to a4:   a25=new@pending a3=old@3
+  after a25:  a3=old@3 a4=new@pending
+  limit 0:    nothing
+  put a2 again, deleted a25: a0=new@pending a1=old@1 a2=back@pending a3=old@3 a4=new@pending a5=old@5
+  the store meanwhile: a1=old@1 a2=old@2 a3=old@3 a4=old@4 a5=old@5 b1=old@6
+  commit: Ok
+  the store: a0=new@7 a1=old@1 a2=back@7 a3=old@3 a4=new@7 a5=old@5 b1=old@6
+5. reads: the snapshot of the beginning
+  Serializable: T2 put k and n, not committed; T1 reads k: 1 (version 1), n: absent (no dirty read)
+    T2 committed; T1 reads k: 1 (version 1), n: absent, scan: k=1@1 (repeatable, no phantom inside the transaction)
+  SnapshotIsolation: T2 put k and n, not committed; T1 reads k: 1 (version 1), n: absent (no dirty read)
+    T2 committed; T1 reads k: 1 (version 1), n: absent, scan: k=1@1 (repeatable, no phantom inside the transaction)
+6. lost update: two transactions read a counter (10) and write it plus one
+  Serializable: T1 commit: Ok; T2 commit: Err, kv: the condition of operation 0 does not hold (the key's version is 2); the counter is 11
+    T2 again: Ok; the counter is 12
+  SnapshotIsolation: T1 commit: Ok; T2 commit: Err, kv: the condition of operation 0 does not hold (the key's version is 2); the counter is 11
+    T2 again: Ok; the counter is 12
+7. write skew (x = y = 80, the rule is x + y >= 100, each takes 60 from one) and phantoms
+  Serializable: T1 (x - 60) commit: Ok; T2 (y - 60) commit: Err, kv: the condition of operation 0 does not hold (the key's version is 3); x + y = 100; the rule holds: true
+  SnapshotIsolation: T1 (x - 60) commit: Ok; T2 (y - 60) commit: Ok; x + y = 40; the rule holds: false
+  Serializable: T1 counted 2 jobs; T2 added one: Ok; T1 counts 2 again; T1 commit: Err, kv: the condition of operation 1 does not hold (the key's version is 3); the store has 3 jobs and says absent
+    a scan with limit 2, then writes by others to a key outside the range and to one behind the limit: commit Ok; then a delete of the first key: commit Err, kv: the condition of operation 1 does not hold (the key's version is 7)
+  SnapshotIsolation: T1 counted 2 jobs; T2 added one: Ok; T1 counts 2 again; T1 commit: Ok; the store has 3 jobs and says 2 (version 4)
+    a scan with limit 2, then writes by others to a key outside the range and to one behind the limit: commit Ok; then a delete of the first key: commit Ok
+8. what a conflict names, and that nothing of the transaction is applied
+  touched a, x, b, scanned c; b was changed: Conflict, index 2 (b is the third key touched), version 4
+  the store: a=old@1 b=theirs@4 c=old@3
+  touched a, x, scanned c; c1 was added: Conflict, index 2 (two keys, then the first scan), version 5 (the store's sequence)
+  blind writes are not checked (Serializable): a transaction that only puts b commits over a newer b:
+    commit: Ok; b is blind (version 7)
+    the same with SnapshotIsolation: commit: Err, kv: the condition of operation 0 does not hold (the key's version is 8); b is theirs once more (version 8)
+  a read after the transaction's own write of the key is not a read of the store:
+    commit: Ok; a is mine (version 10)
+9. limits and refusals
+  a key of 4097 bytes: Err, kv: a key is longer than 4096 bytes
+  1024 keys written; one more: Err, kv: a transaction writes more than 1024 keys; one of them again: Ok; a delete of one: Ok
+  commit: Ok; the store has 1023 entries, all with version 1
+  65535 keys read: true; a scan: Ok; one more scan: Err, kv: a transaction has read more than 65536 keys and scans
+    a get of a new key: Err, kv: a transaction has read more than 65536 keys and scans; of a key read before: Ok; a put of the new key and a get of it: Ok; commit: Ok
+    SnapshotIsolation remembers no reads: 65600 keys read: true
+  begin on a read-only store: Err, kv: the store is open read-only
+  the store is closed under a transaction: get z (its own write) Ok; get a key of the snapshot Ok; commit Err, kv: the store is closed
+  begin on a closed store: Err, kv: the store is closed
+10. a transaction across a compaction, with Always, and after a reopen
+  begin, scan (100 entries), get, put, compact(), commit: Ok; version 201; check Ok
+  the same with a conflicting write before the compaction: Err, kv: the condition of operation 0 does not hold (the key's version is 202)
+  after a reopen: 200 entries, k005 is new (version 201), k006 is theirs (version 202)

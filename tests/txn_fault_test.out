@@ -1,0 +1,111 @@
+1. a read fails inside a transaction (get, then scan)
+  get a: Err, kv: read: Input/output error (injected)
+  get a again: Ok
+  scan: Err, kv: read: Input/output error (injected)
+  scan again: Ok, 2 entries
+  commit: Ok
+  commit again: Err, kv: the transaction has ended
+  the store: reads work: true; writes: accepted; shows a b x y
+  close(): Ok
+  a reopen finds: a b x y
+  a power loss after the commit call, then a reopen: a b x y
+  10 power losses that keep random parts of what was not synced: the transaction's writes were there after 10 of them, never one without the other; wrong in this case: 0
+2. a read fails while the commit looks at what the transaction read
+  commit: Err, kv: read: Input/output error (injected)
+  commit again: Err, kv: the transaction has ended
+  the store: reads work: true; writes: accepted; shows a b
+  a new transaction with the same writes: Ok
+  the store: reads work: true; writes: accepted; shows a b x y
+  close(): Ok
+  a reopen finds: a b x y
+  a power loss after the commit call, then a reopen: a b x y
+  10 power losses that keep random parts of what was not synced: the transaction's writes were there after 10 of them, never one without the other; wrong in this case: 0
+3. the write of the commit fails outright
+  commit: Err, kv: write: Input/output error (injected)
+  commit again: Err, kv: the transaction has ended
+  the store: reads work: true; writes: accepted; shows a b
+  a new transaction with the same writes: Ok
+  the store: reads work: true; writes: accepted; shows a b x y
+  close(): Ok
+  a reopen finds: a b x y
+  a power loss after the commit call, then a reopen: a b x y
+  10 power losses that keep random parts of what was not synced: the transaction's writes were there after 10 of them, never one without the other; wrong in this case: 0
+4. the disk fills up during the commit (a short write, then ENOSPC)
+  commit: Err, kv: write: No space left on device (injected)
+  commit again: Err, kv: the transaction has ended
+  the store: reads work: true; writes: accepted; shows a b
+  a new transaction with the same writes: Ok
+  the store: reads work: true; writes: accepted; shows a b x y
+  close(): Ok
+  a reopen finds: a b x y
+  a power loss after the commit call, then a reopen: a b x y
+  10 power losses that keep random parts of what was not synced: the transaction's writes were there after 10 of them, never one without the other; wrong in this case: 0
+5. Always: the commit's write succeeds and its fsync fails
+  commit: Err, kv: sync: Input/output error (injected)
+  commit again: Err, kv: the transaction has ended
+  the store: reads work: true; writes: refused (kv: an earlier write failed; open the store again); shows a b
+  close(): Err, kv: an earlier write failed; open the store again
+  a reopen finds: a b
+  a power loss after the commit call, then a reopen: a b
+  10 power losses that keep random parts of what was not synced: the transaction's writes were there after 0 of them, never one without the other; wrong in this case: 0
+6. Never: the commit is acknowledged and nothing is synced
+  commit: Ok
+  commit again: Err, kv: the transaction has ended
+  the store: reads work: true; writes: accepted; shows a b x y
+  close(): Ok
+  a reopen finds: a b x y
+  a power loss after the commit call, then a reopen: a b
+  10 power losses that keep random parts of what was not synced: the transaction's writes were there after 7 of them, never one without the other; wrong in this case: 0
+7. Always: the commit is acknowledged
+  commit: Ok
+  commit again: Err, kv: the transaction has ended
+  the store: reads work: true; writes: accepted; shows a b x y
+  close(): Ok
+  a reopen finds: a b x y
+  a power loss after the commit call, then a reopen: a b x y
+  10 power losses that keep random parts of what was not synced: the transaction's writes were there after 10 of them, never one without the other; wrong in this case: 0
+8. the process stops in the middle of the commit's write
+  commit: Err, kv: write: the process has stopped (injected)
+  commit again: Err, kv: the transaction has ended
+  (the process is gone)
+  a reopen finds: a b
+  a power loss after the commit call, then a reopen: a b
+  10 power losses that keep random parts of what was not synced: the transaction's writes were there after 0 of them, never one without the other; wrong in this case: 0
+9. SnapshotIsolation: a read fails while the commit looks up the versions of its keys
+  commit: Err, kv: read: Input/output error (injected)
+  commit again: Err, kv: the transaction has ended
+  the store: reads work: true; writes: accepted; shows a b
+  a new transaction with the same writes: Ok
+  the store: reads work: true; writes: accepted; shows a b x y
+  close(): Ok
+  a reopen finds: a b x y
+  a power loss after the commit call, then a reopen: a b x y
+  10 power losses that keep random parts of what was not synced: the transaction's writes were there after 10 of them, never one without the other; wrong in this case: 0
+txn-faults-always: 351 episodes; 1087 commits acknowledged, 158 conflicts, 161 without writes, 209 commits and other writes failed with Io, 187 refused by a failed store
+  475 writes by others before a commit; 2639 reads in transactions compared with the model, 254 failed with Io
+  operations that faults hit: 17 open, 179 read, 58 write, 36 fsync, 3 truncate, 2 rename, 20 remove, 8 fsync of the directory, 2 stat, 9 lock; the process stopped in 57 episodes; 25 stores were left failed
+  ends: 71 closes, 101 processes gone, 79 power losses that kept what was synced, 100 that kept random parts of the rest
+  reopens with a fault: 96, 67 refused with Io, 31 followed by a power loss
+  found at the next open: the last acknowledged state 346 times, with the write that failed 5, an earlier state (unsynced writes lost) 0; most entries 50
+  wrong: 0
+txn-faults-never: 351 episodes; 1128 commits acknowledged, 149 conflicts, 182 without writes, 171 commits and other writes failed with Io, 83 refused by a failed store
+  478 writes by others before a commit; 2603 reads in transactions compared with the model, 201 failed with Io
+  operations that faults hit: 16 open, 166 read, 88 write, 13 fsync, 2 truncate, 3 rename, 16 remove, 1 fsync of the directory, 9 stat, 6 lock; the process stopped in 42 episodes; 9 stores were left failed
+  ends: 81 closes, 80 processes gone, 108 power losses that kept what was synced, 82 that kept random parts of the rest
+  reopens with a fault: 91, 68 refused with Io, 33 followed by a power loss
+  found at the next open: the last acknowledged state 218 times, with the write that failed 0, an earlier state (unsynced writes lost) 133; most entries 51
+  wrong: 0
+txn-faults-always-default-nodes: 201 episodes; 642 commits acknowledged, 56 conflicts, 98 without writes, 101 commits and other writes failed with Io, 133 refused by a failed store
+  246 writes by others before a commit; 1531 reads in transactions compared with the model, 78 failed with Io
+  operations that faults hit: 13 open, 95 read, 42 write, 28 fsync, 3 truncate, 1 rename, 16 remove, 4 fsync of the directory, 1 stat, 5 lock; the process stopped in 24 episodes; 25 stores were left failed
+  ends: 46 closes, 53 processes gone, 55 power losses that kept what was synced, 47 that kept random parts of the rest
+  reopens with a fault: 65, 43 refused with Io, 22 followed by a power loss
+  found at the next open: the last acknowledged state 198 times, with the write that failed 3, an earlier state (unsynced writes lost) 0; most entries 305
+  wrong: 0
+txn-faults-never-few-keys: 201 episodes; 690 commits acknowledged, 122 conflicts, 98 without writes, 34 commits and other writes failed with Io, 66 refused by a failed store
+  319 writes by others before a commit; 1590 reads in transactions compared with the model, 32 failed with Io
+  operations that faults hit: 7 open, 77 read, 44 write, 3 fsync, 7 truncate, 5 remove, 2 fsync of the directory, 2 stat, 4 lock; the process stopped in 8 episodes; 10 stores were left failed
+  ends: 46 closes, 59 processes gone, 39 power losses that kept what was synced, 57 that kept random parts of the rest
+  reopens with a fault: 59, 39 refused with Io, 25 followed by a power loss
+  found at the next open: the last acknowledged state 120 times, with the write that failed 0, an earlier state (unsynced writes lost) 81; most entries 12
+  wrong: 0

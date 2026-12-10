@@ -1,0 +1,11 @@
+commits that failed with anything but Conflict, and other surprises: 0
+rules broken in the readers' snapshots: 0
+the readers read: true
+transfers: 8 accounts hold 8000
+on call at the end: 1
+queue: 240 items, numbered 1..240 without a gap: true, each worker's in its order: true
+the counter after 4 x 100 increments: 400
+the rules in the final state: true
+entries: 250, failed compactions: 0
+check: true
+after a reopen: 250 entries, the rules hold: true, check true

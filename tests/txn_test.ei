@@ -1,0 +1,411 @@
+//! Interactive transactions, one case at a time, results printed: reads that see the
+//! transaction's own writes, commit and rollback, and what each isolation level does
+//! with a lost update, a write skew and a phantom. The cases with two transactions run
+//! them interleaved on one task: nothing waits, so the interleaving is the test's.
+
+import std.bytes
+import std.fs
+import kv
+import kv.tests.util as util
+
+fn b(s: str) -> List[u8] { s.bytes() }
+
+fn said[T](r: Result[T, kv.Error]) -> String {
+    match r {
+        Ok(_) => String.from("Ok")
+        Err(e) => {
+            let mut s = String.from("Err, ")
+            e.show(inout s)
+            s
+        }
+    }
+}
+
+fn ver(v: u64) -> String {
+    if v == kv.PENDING { return String.from("pending") }
+    String.from_int(v as i64)
+}
+
+fn item(r: Result[Option[kv.Item], kv.Error]) -> String {
+    match r {
+        Ok(Some(it)) => {
+            let mut s = util.text(it.value)
+            s.push_str(" (version ")
+            s.append(ver(it.version))
+            s.push_str(")")
+            s
+        }
+        Ok(None) => String.from("absent")
+        Err(e) => {
+            let mut s = String.from("Err, ")
+            e.show(inout s)
+            s
+        }
+    }
+}
+
+fn list(r: Result[List[kv.Entry], kv.Error]) -> String {
+    match r {
+        Ok(es) => {
+            let mut s = String.from("")
+            for e in es {
+                if s.len() > 0 { s.push_str(" ") }
+                s.append(util.text(e.key))
+                s.push_str("=")
+                s.append(util.text(e.value))
+                s.push_str("@")
+                s.append(ver(e.version))
+            }
+            if s.len() == 0 { s.push_str("nothing") }
+            s
+        }
+        Err(e) => {
+            let mut s = String.from("Err, ")
+            e.show(inout s)
+            s
+        }
+    }
+}
+
+fn level_name(l: kv.Isolation) -> str {
+    match l {
+        kv.Serializable => "Serializable"
+        kv.SnapshotIsolation => "SnapshotIsolation"
+    }
+}
+
+fn num(st: kv.Store, k: List[u8]) -> u64 uses io {
+    match st.get(k).unwrap() {
+        Some(it) => bytes.parse_u64(it.value).unwrap()
+        None => 0
+    }
+}
+
+fn tnum(inout t: kv.Txn, k: List[u8]) -> u64 uses io {
+    match t.get(k).unwrap() {
+        Some(it) => bytes.parse_u64(it.value).unwrap()
+        None => 0
+    }
+}
+
+fn open(name: str, sync: kv.Sync) -> kv.Store uses io, fs, clock {
+    let mut o = kv.options()
+    o.sync = sync
+    o.node_bytes = 256
+    kv.open(util.fresh(name), o).unwrap()
+}
+
+fn basics() uses io, fs, clock {
+    let k_a = b("a")
+    let k_2 = b("2")
+    let k_b = b("b")
+    let k_new = b("new")
+    let k_c = b("c")
+    let k_3 = b("3")
+    print("1. begin, put, get, commit")
+    let st = open("txn-basics", kv.Never)
+    let v0 = st.put(b("a"), b("1")).unwrap()
+    let mut t = st.begin().unwrap()
+    print("  the transaction reads sequence {t.sequence()}")
+    print("  get a: {item(t.get(k_a))}")
+    print("  put a, put b, delete c: {said(t.put(k_a, k_2))}, {said(t.put(k_b, k_new))}, {said(t.delete(k_c))}")
+    print("  the transaction's get a: {item(t.get(k_a))}; b: {item(t.get(k_b))}; version of b: {ver(t.version(k_b).unwrap())}")
+    print("  the store's get a: {item(st.get(k_a))}; b: {item(st.get(k_b))}; sequence {st.sequence().unwrap()}")
+    let r = t.commit()
+    print("  commit: {said(r)}, version {r.unwrap()}")
+    print("  the store's get a: {item(st.get(k_a))}; b: {item(st.get(k_b))}; sequence {st.sequence().unwrap()}")
+    print("  after the commit: get {said(t.get(k_a))}; put {said(t.put(k_a, k_3))}; scan {said(t.scan(kv.all()))}; commit {said(t.commit())}")
+
+    print("2. rollback")
+    let mut t2 = st.begin().unwrap()
+    let p = t2.put(b("a"), b("gone")).unwrap()
+    let d = t2.delete(b("b")).unwrap()
+    print("  in the transaction: a {item(t2.get(k_a))}, b {item(t2.get(k_b))}")
+    t2.rollback()
+    print("  after the rollback the store has: {list(st.scan(kv.all()))}; sequence {st.sequence().unwrap()}")
+    print("  the transaction: get {said(t2.get(k_a))}; commit {said(t2.commit())}")
+    t2.rollback()
+
+    print("3. a transaction without writes, and one whose writes change nothing")
+    let mut t3 = st.begin().unwrap()
+    let seen = t3.get(b("a")).unwrap()
+    let other = st.put(b("a"), b("changed meanwhile")).unwrap()
+    let r3 = t3.commit()
+    print("  read a, a is changed by someone else, commit: {said(r3)}, sequence {r3.unwrap()} (its snapshot's; the store is at {st.sequence().unwrap()})")
+    let mut t4 = st.begin().unwrap()
+    let d4 = t4.delete(b("never there")).unwrap()
+    let r4 = t4.commit()
+    print("  delete of an absent key, commit: {said(r4)}, sequence {r4.unwrap()}; the store is at {st.sequence().unwrap()}")
+    st.close().unwrap()
+}
+
+fn own_writes() uses io, fs, clock {
+    let k_a = b("a")
+    let k_a2 = b("a2")
+    let k_a4 = b("a4")
+    let k_a25 = b("a25")
+    print("4. scans see the transaction's own writes")
+    let st = open("txn-scans", kv.Never)
+    for k in ["a1", "a2", "a3", "a4", "a5", "b1"] { let v = st.put(b(k), b("old")).unwrap() }
+    let mut t = st.begin().unwrap()
+    let x1 = t.delete(b("a2")).unwrap()
+    let x2 = t.put(b("a25"), b("new")).unwrap()
+    let x3 = t.put(b("a4"), b("new")).unwrap()
+    let x4 = t.put(b("a0"), b("new")).unwrap()
+    let x5 = t.delete(b("a9")).unwrap()
+    print("  deleted a2, put a25, a4, a0, deleted a9 (absent)")
+    print("  all:        {list(t.scan(kv.all()))}")
+    print("  prefix a:   {list(t.scan(kv.prefix(k_a)))}")
+    print("  reversed:   {list(t.scan(kv.all().reversed()))}")
+    print("  limit 3:    {list(t.scan(kv.all().limit(3)))}")
+    print("  last 3:     {list(t.scan(kv.all().reversed().limit(3)))}")
+    print("  a2 to a4:   {list(t.scan(kv.range(k_a2, k_a4)))}")
+    print("  after a25:  {list(t.scan(kv.prefix(k_a).after(k_a25).limit(2)))}")
+    print("  limit 0:    {list(t.scan(kv.all().limit(0)))}")
+    let x6 = t.put(b("a2"), b("back")).unwrap()
+    let x7 = t.delete(b("a25")).unwrap()
+    print("  put a2 again, deleted a25: {list(t.scan(kv.prefix(k_a)))}")
+    print("  the store meanwhile: {list(st.scan(kv.all()))}")
+    print("  commit: {said(t.commit())}")
+    print("  the store: {list(st.scan(kv.all()))}")
+    st.close().unwrap()
+}
+
+fn isolation_reads(level: kv.Isolation) uses io, fs, clock {
+    let k_k = b("k")
+    let k_n = b("n")
+    let st = open("txn-reads", kv.Never)
+    let v = st.put(b("k"), b("1")).unwrap()
+    let mut t1 = st.begin_with(level).unwrap()
+    let mut t2 = st.begin_with(level).unwrap()
+    let p = t2.put(b("k"), b("2")).unwrap()
+    let q = t2.put(b("n"), b("2")).unwrap()
+    print("  {level_name(level)}: T2 put k and n, not committed; T1 reads k: {item(t1.get(k_k))}, n: {item(t1.get(k_n))} (no dirty read)")
+    let c = t2.commit().unwrap()
+    print("    T2 committed; T1 reads k: {item(t1.get(k_k))}, n: {item(t1.get(k_n))}, scan: {list(t1.scan(kv.all()))} (repeatable, no phantom inside the transaction)")
+    t1.rollback()
+    st.close().unwrap()
+}
+
+/// Two transactions read the counter and write it plus one.
+fn lost_update(level: kv.Isolation) uses io, fs, clock {
+    let k_counter = b("counter")
+    let st = open("txn-lost", kv.Never)
+    let v = st.put(b("counter"), b("10")).unwrap()
+    let mut t1 = st.begin_with(level).unwrap()
+    let mut t2 = st.begin_with(level).unwrap()
+    let n1 = tnum(inout t1, b("counter"))
+    let n2 = tnum(inout t2, b("counter"))
+    let p1 = t1.put(b("counter"), bytes.from_u64(n1 + 1)).unwrap()
+    let p2 = t2.put(b("counter"), bytes.from_u64(n2 + 1)).unwrap()
+    let r1 = t1.commit()
+    let r2 = t2.commit()
+    print("  {level_name(level)}: T1 commit: {said(r1)}; T2 commit: {said(r2)}; the counter is {num(st, k_counter)}")
+    // the loser begins again
+    let mut t3 = st.begin_with(level).unwrap()
+    let n3 = tnum(inout t3, b("counter"))
+    let p3 = t3.put(b("counter"), bytes.from_u64(n3 + 1)).unwrap()
+    print("    T2 again: {said(t3.commit())}; the counter is {num(st, k_counter)}")
+    st.close().unwrap()
+}
+
+/// The rule: x + y >= 100. Each transaction reads both and takes 60 from one of them if
+/// the rule allows it.
+fn write_skew(level: kv.Isolation) uses io, fs, clock {
+    let st = open("txn-skew", kv.Never)
+    let v1 = st.put(b("x"), b("80")).unwrap()
+    let v2 = st.put(b("y"), b("80")).unwrap()
+    let mut t1 = st.begin_with(level).unwrap()
+    let mut t2 = st.begin_with(level).unwrap()
+    let x1 = tnum(inout t1, b("x"))
+    let y1 = tnum(inout t1, b("y"))
+    let x2 = tnum(inout t2, b("x"))
+    let y2 = tnum(inout t2, b("y"))
+    if x1 + y1 - 60 >= 100 { let p = t1.put(b("x"), bytes.from_u64(x1 - 60)).unwrap() }
+    if x2 + y2 - 60 >= 100 { let p = t2.put(b("y"), bytes.from_u64(y2 - 60)).unwrap() }
+    let r1 = t1.commit()
+    let r2 = t2.commit()
+    let x = num(st, b("x"))
+    let y = num(st, b("y"))
+    print("  {level_name(level)}: T1 (x - 60) commit: {said(r1)}; T2 (y - 60) commit: {said(r2)}; x + y = {x + y}; the rule holds: {x + y >= 100}")
+    st.close().unwrap()
+}
+
+/// T1 counts the entries under "job/" and writes the count; T2 adds a job meanwhile.
+fn phantom(level: kv.Isolation) uses io, fs, clock {
+    let k_jobs = b("jobs")
+    let st = open("txn-phantom", kv.Never)
+    let v1 = st.put(b("job/1"), b("x")).unwrap()
+    let v2 = st.put(b("job/2"), b("x")).unwrap()
+    let mut t1 = st.begin_with(level).unwrap()
+    let n = t1.scan(kv.prefix(b("job/"))).unwrap().len()
+    let mut t2 = st.begin_with(level).unwrap()
+    let p2 = t2.put(b("job/3"), b("x")).unwrap()
+    let r2 = t2.commit()
+    let again = t1.scan(kv.prefix(b("job/"))).unwrap().len()
+    let p1 = t1.put(b("jobs"), bytes.from_u64(n as u64)).unwrap()
+    let r1 = t1.commit()
+    let jobs = st.scan(kv.prefix(b("job/"))).unwrap().len()
+    print("  {level_name(level)}: T1 counted {n} jobs; T2 added one: {said(r2)}; T1 counts {again} again; T1 commit: {said(r1)}; the store has {jobs} jobs and says {item(st.get(k_jobs))}")
+    // a write outside the scanned range, and one to a key in it that the scan's limit left out
+    let mut t3 = st.begin_with(level).unwrap()
+    let first = t3.scan(kv.prefix(b("job/")).limit(2)).unwrap().len()
+    let o1 = st.put(b("other"), b("x")).unwrap()
+    let o2 = st.put(b("job/9"), b("x")).unwrap()
+    let p3 = t3.put(b("first"), bytes.from_u64(first as u64)).unwrap()
+    let r3 = t3.commit()
+    let mut t4 = st.begin_with(level).unwrap()
+    let first4 = t4.scan(kv.prefix(b("job/")).limit(2)).unwrap().len()
+    let o4 = st.delete(b("job/1")).unwrap()
+    let p4 = t4.put(b("first"), bytes.from_u64(first4 as u64)).unwrap()
+    let r4 = t4.commit()
+    print("    a scan with limit 2, then writes by others to a key outside the range and to one behind the limit: commit {said(r3)}; then a delete of the first key: commit {said(r4)}")
+    st.close().unwrap()
+}
+
+fn conflicts() uses io, fs, clock {
+    let k_b = b("b")
+    let k_a = b("a")
+    print("8. what a conflict names, and that nothing of the transaction is applied")
+    let st = open("txn-conflict", kv.Never)
+    for k in ["a", "b", "c"] { let v = st.put(b(k), b("old")).unwrap() }
+    let mut t = st.begin().unwrap()
+    let g1 = t.get(b("a")).unwrap()
+    let p1 = t.put(b("x"), b("new")).unwrap()
+    let g2 = t.get(b("b")).unwrap()
+    let p2 = t.put(b("a"), b("new")).unwrap()
+    let s1 = t.scan(kv.prefix(b("c"))).unwrap()
+    let other = st.put(b("b"), b("theirs")).unwrap()
+    match t.commit() {
+        Err(kv.Conflict(index, version)) => print("  touched a, x, b, scanned c; b was changed: Conflict, index {index} (b is the third key touched), version {version}")
+        r => print("  unexpected: {said(r)}")
+    }
+    print("  the store: {list(st.scan(kv.all()))}")
+    let mut t2 = st.begin().unwrap()
+    let g3 = t2.get(b("a")).unwrap()
+    let s2 = t2.scan(kv.prefix(b("c"))).unwrap()
+    let p3 = t2.put(b("x"), b("new")).unwrap()
+    let other2 = st.put(b("c1"), b("theirs")).unwrap()
+    match t2.commit() {
+        Err(kv.Conflict(index, version)) => print("  touched a, x, scanned c; c1 was added: Conflict, index {index} (two keys, then the first scan), version {version} (the store's sequence)")
+        r => print("  unexpected: {said(r)}")
+    }
+    print("  blind writes are not checked (Serializable): a transaction that only puts b commits over a newer b:")
+    let mut t3 = st.begin().unwrap()
+    let p4 = t3.put(b("b"), b("blind")).unwrap()
+    let other3 = st.put(b("b"), b("theirs again")).unwrap()
+    print("    commit: {said(t3.commit())}; b is {item(st.get(k_b))}")
+    let mut t4 = st.begin_with(kv.SnapshotIsolation).unwrap()
+    let p5 = t4.put(b("b"), b("blind")).unwrap()
+    let other4 = st.put(b("b"), b("theirs once more")).unwrap()
+    print("    the same with SnapshotIsolation: commit: {said(t4.commit())}; b is {item(st.get(k_b))}")
+    print("  a read after the transaction's own write of the key is not a read of the store:")
+    let mut t5 = st.begin().unwrap()
+    let p6 = t5.put(b("a"), b("mine")).unwrap()
+    let g4 = t5.get(b("a")).unwrap()
+    let other5 = st.put(b("a"), b("theirs")).unwrap()
+    print("    commit: {said(t5.commit())}; a is {item(st.get(k_a))}")
+    st.close().unwrap()
+}
+
+fn limits() uses io, fs, clock {
+    let k_v = b("v")
+    let k_more = b("more")
+    let k_w = b("w")
+    let k_z = b("z")
+    print("9. limits and refusals")
+    let st = open("txn-limits", kv.Never)
+    let mut t = st.begin().unwrap()
+    let mut long: List[u8] = List.new()
+    for i in 0..4097 { long.push(107) }
+    print("  a key of 4097 bytes: {said(t.put(long, k_v))}")
+    for i in 0..1024 { let p = t.put(util.key(i as u64, 4), b("v")).unwrap() }
+    print("  1024 keys written; one more: {said(t.put(k_more, k_v))}; one of them again: {said(t.put(util.key(7, 4), k_w))}; a delete of one: {said(t.delete(util.key(8, 4)))}")
+    print("  commit: {said(t.commit())}; the store has {st.len().unwrap()} entries, all with version {st.version(util.key(7, 4)).unwrap()}")
+    // the reads a Serializable transaction remembers: 65536 keys and scans
+    let mut big = st.begin().unwrap()
+    let mut fine = true
+    for i in 0..65535 {
+        if big.version(util.key(100000 + (i as u64), 6)).is_err() { fine = false }
+    }
+    let k_first = util.key(100000, 6)
+    let k_new = util.key(1, 6)
+    let q = kv.prefix(b("k0000"))
+    let last = said(big.scan(q))
+    let scan_over = said(big.scan(q))
+    let get_over = said(big.get(k_new))
+    let again = said(big.get(k_first))
+    let pw = big.put(k_new, b("v")).unwrap()
+    let own = said(big.get(k_new))
+    print("  65535 keys read: {fine}; a scan: {last}; one more scan: {scan_over}")
+    print("    a get of a new key: {get_over}; of a key read before: {again}; a put of the new key and a get of it: {own}; commit: {said(big.commit())}")
+    let mut si = st.begin_with(kv.SnapshotIsolation).unwrap()
+    let mut si_fine = true
+    for i in 0..65600 {
+        if si.version(util.key(100000 + (i as u64), 6)).is_err() { si_fine = false }
+    }
+    print("    SnapshotIsolation remembers no reads: 65600 keys read: {si_fine}")
+    si.rollback()
+    let dir = util.fresh("txn-limits-ro")
+    let w = kv.open(dir, kv.options()).unwrap()
+    let v = w.put(b("a"), b("1")).unwrap()
+    w.close().unwrap()
+    let ro = kv.open_read_only(dir, kv.options()).unwrap()
+    print("  begin on a read-only store: {said(ro.begin())}")
+    ro.close().unwrap()
+    let mut t2 = st.begin().unwrap()
+    let p2 = t2.put(b("z"), b("v")).unwrap()
+    st.close().unwrap()
+    print("  the store is closed under a transaction: get z (its own write) {said(t2.get(k_z))}; get a key of the snapshot {said(t2.get(util.key(1, 4)))}; commit {said(t2.commit())}")
+    print("  begin on a closed store: {said(st.begin())}")
+    let gone = fs.remove_all(dir)
+}
+
+fn upkeep() uses io, fs, clock {
+    print("10. a transaction across a compaction, with Always, and after a reopen")
+    let dir = util.fresh("txn-upkeep")
+    let mut o = kv.options()
+    o.node_bytes = 256
+    let st = kv.open(dir, o).unwrap()
+    for i in 0..200 { let v = st.put(util.key(i as u64, 3), b("old")).unwrap() }
+    let mut t = st.begin().unwrap()
+    let n = t.scan(kv.prefix(b("k1"))).unwrap().len()
+    let g = t.get(util.key(5, 3)).unwrap()
+    let p = t.put(util.key(5, 3), b("new")).unwrap()
+    st.compact().unwrap()
+    let r = t.commit()
+    print("  begin, scan ({n} entries), get, put, compact(), commit: {said(r)}; version {st.version(util.key(5, 3)).unwrap()}; check {said(st.check())}")
+    let mut t2 = st.begin().unwrap()
+    let g2 = t2.get(util.key(6, 3)).unwrap()
+    let p2 = t2.put(util.key(6, 3), b("new")).unwrap()
+    let v2 = st.put(util.key(6, 3), b("theirs")).unwrap()
+    st.compact().unwrap()
+    print("  the same with a conflicting write before the compaction: {said(t2.commit())}")
+    st.close().unwrap()
+    let again = kv.open(dir, o).unwrap()
+    print("  after a reopen: {again.len().unwrap()} entries, k005 is {item(again.get(util.key(5, 3)))}, k006 is {item(again.get(util.key(6, 3)))}")
+    again.close().unwrap()
+    let gone = fs.remove_all(dir)
+}
+
+fn main() uses io, fs, clock {
+    basics()
+    own_writes()
+    print("5. reads: the snapshot of the beginning")
+    isolation_reads(kv.Serializable)
+    isolation_reads(kv.SnapshotIsolation)
+    print("6. lost update: two transactions read a counter (10) and write it plus one")
+    lost_update(kv.Serializable)
+    lost_update(kv.SnapshotIsolation)
+    print("7. write skew (x = y = 80, the rule is x + y >= 100, each takes 60 from one) and phantoms")
+    write_skew(kv.Serializable)
+    write_skew(kv.SnapshotIsolation)
+    phantom(kv.Serializable)
+    phantom(kv.SnapshotIsolation)
+    conflicts()
+    limits()
+    upkeep()
+    for name in ["txn-basics", "txn-scans", "txn-reads", "txn-lost", "txn-skew", "txn-phantom", "txn-conflict", "txn-limits"] {
+        let gone = fs.remove_all(util.fresh(name))
+    }
+}

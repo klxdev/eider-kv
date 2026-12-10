@@ -15,6 +15,10 @@
 //!   version number, the store's sequence, which every item it writes then carries.
 //!   Conditions (`Expect`) compare an item's version: the whole write fails with
 //!   `Conflict` when one does not hold.
+//! - Transactions: `begin()` gives a `Txn` that reads the state of that moment plus its
+//!   own `put`s and `delete`s, and whose `commit` applies them as one write, or fails with
+//!   `Conflict` when a write that committed meanwhile changed what it depends on
+//!   (`Isolation`: everything it read, or only what it writes).
 //! - Upkeep: `sync`, `compact`, `check`, `stats`.
 //!
 //! Concurrency: any number of readers, one writer at a time (others wait). A reader never
@@ -671,8 +675,12 @@ fn apply(st: Store, b: Batch) -> Result[Done, Error] uses io, fs, clock {
         seen.insert(op.key, true)
     }
     if total > MAX_BATCH_BYTES { return Err(invalid("a batch's keys and values are more than 16 MiB")) }
-    let ops = b.ops
-    let step = st.writer.modify(|inout w: Writer| -> Result[Step, Error] { commit(st, inout w, ops) })?
+    run(st, b.ops, List.new())
+}
+
+/// One write: `ops` (each key once) and, for a transaction, the scans it depends on.
+fn run(st: Store, ops: List[Op], guards: List[Ranged]) -> Result[Done, Error] uses io, fs, clock {
+    let step = st.writer.modify(|inout w: Writer| -> Result[Step, Error] { commit(st, inout w, ops, guards) })?
     match step {
         Wrote(seq, changes, ticket) => {
             // with Always: not before an fsync covers the block (or the state it left as it was)
@@ -748,6 +756,18 @@ impl Store {
     /// The version of the last write.
     fn sequence(self) -> Result[u64, Error] { Ok(self.snapshot()?.seq) }
 
+    /// Begins a `Serializable` transaction on the current state. See `Txn`.
+    fn begin(self) -> Result[Txn, Error] { self.begin_with(Serializable) }
+
+    /// Begins a transaction with the isolation level `level`. Beginning one costs what a
+    /// snapshot costs, and an open transaction holds nothing but its snapshot: no lock, and
+    /// no other transaction, write or read waits for it. `Invalid` on a read-only store.
+    fn begin_with(self, level: Isolation) -> Result[Txn, Error] {
+        if self.cfg.read_only { return Err(read_only()) }
+        let snap = self.snapshot()?
+        Ok(Txn(self, snap, level, List.new(), Map.new(), List.new(), List.new(), 0, true))
+    }
+
     /// Gives every write so far to fsync. For `Every` and `Never`; with `Always` there is
     /// nothing left to do.
     fn sync(self) -> Result[bool, Error] uses io, fs, clock {
@@ -790,6 +810,269 @@ impl Store {
         let st = self
         self.writer.modify(|inout w: Writer| -> Result[bool, Error] { close_now(st, inout w) })
     }
+}
+
+// ---- transactions
+//
+// A transaction is a snapshot, the writes made so far (kept in memory) and a note of what
+// was read. `commit` turns it into one write of the store, as a batch is one: conditions
+// on the versions of the keys it depends on, then every put and delete, applied together
+// or not at all by the writer (`commit` below), which also looks at the scans again. So
+// nothing is locked while a transaction is open, and a transaction that loses returns
+// `Conflict` and has changed nothing.
+
+/// What a transaction's commit checks (README, "Transactions", has the precise rules).
+/// - `Serializable`: everything the transaction read from the store is as it was read:
+///   every key that `get` or `version` looked at has the version it had, and every `scan`
+///   would return the same keys and versions. A transaction that commits is then
+///   equivalent to one that ran alone at the moment of its commit.
+/// - `SnapshotIsolation`: only the keys the transaction writes are checked: none of them
+///   was changed by a write that committed after the transaction began (the first
+///   committer wins). Reads are not checked, so two transactions that read the same keys
+///   and write different ones both commit (write skew).
+pub type Isolation = | Serializable | SnapshotIsolation
+
+/// The version `Txn.get`, `Txn.version` and `Txn.scan` give for an item the transaction
+/// itself has put and not yet committed (its version is not known before the commit).
+pub const PENDING: u64 = 18446744073709551615
+
+/// The most keys and scans whose reads one `Serializable` transaction remembers.
+pub const MAX_TXN_READS: usize = 65536
+
+/// A key a transaction has read or written: the version the snapshot had for it when it
+/// was read from there (`read`), and what the transaction did to it (`wrote`: a put of
+/// `value` when `put`, else a delete).
+pub type Touch = { key: List[u8], read: bool, seen: u64, wrote: bool, put: bool, value: List[u8] }
+
+/// A scan a transaction made in its snapshot: the query as the tree was asked, and a sum
+/// over the keys and versions that came back (`mark`).
+pub type Ranged = { q: Query, sum: u64 }
+
+/// The number of entries and a hash of their keys and versions, in order: two scans of
+/// the same range agree on it when they found the same keys with the same versions
+/// (XXH64, chained; the values are not read).
+fn mark(hits: List[tree.Hit]) -> u64 {
+    let mut h: u64 = hits.len() as u64
+    for x in hits {
+        let mut b = x.key.copy()
+        f.put64(inout b, x.ver)
+        h = f.xxh64(b, 0, b.len(), h)
+    }
+    h
+}
+
+/// An interactive write transaction (`Store.begin`): reads that see the state of the
+/// moment it began plus its own writes, puts and deletes that stay in memory, and `commit`,
+/// which applies all of them as one atomic write or returns `Conflict` and applies none.
+/// `rollback` drops it. A value like a `Batch`, not a handle like a `Store`: it belongs to
+/// the task that uses it, and two holders of a `Txn` do not share one transaction.
+///
+/// (`keys` are the keys touched, in the order of the first touch, `at` finds one, `order`
+/// lists the written ones in key order, `scans` are the scans to look at again.)
+pub type Txn = { st: Store, snap: Snapshot, level: Isolation, keys: List[Touch], at: Map[List[u8], usize], order: List[usize], scans: List[Ranged], bytes: usize, open: bool }
+
+fn ended() -> Error { invalid("the transaction has ended") }
+
+fn in_range(q: Query, k: List[u8]) -> bool {
+    bytes.compare(k, q.lo) >= 0 && (!q.bounded || bytes.compare(k, q.hi) < 0)
+}
+
+impl Txn {
+    fn tracks(self) -> bool {
+        match self.level {
+            Serializable => true
+            SnapshotIsolation => false
+        }
+    }
+
+    /// The index in `keys` of `key`, which is added when it is not there.
+    fn touch(inout self, key: List[u8]) -> usize {
+        match self.at.get(key) {
+            Some(i) => i
+            None => {
+                self.keys.push(Touch(key, false, 0, false, false, List.new()))
+                self.at.insert(key, self.keys.len() - 1)
+                self.keys.len() - 1
+            }
+        }
+    }
+
+    /// Whether one more read can be remembered (a key that was read before needs no room).
+    fn room(self, key: List[u8]) -> Result[bool, Error] {
+        if !self.tracks() || self.at.contains(key) || self.keys.len() + self.scans.len() < MAX_TXN_READS { return Ok(true) }
+        Err(invalid("a transaction has read more than 65536 keys and scans"))
+    }
+
+    /// Remembers for the commit that the snapshot has `key` at version `v`. Only a read
+    /// that the caller got is remembered: one that failed is not a read.
+    fn note(inout self, key: List[u8], v: u64) {
+        if !self.tracks() { return }
+        let i = self.touch(key)
+        self.keys[i].read = true
+        self.keys[i].seen = v
+    }
+
+    /// What the transaction itself did to `key`: 0 nothing, 1 a put, 2 a delete.
+    fn own(self, key: List[u8]) -> (i32, usize) {
+        match self.at.get(key) {
+            Some(i) => if !self.keys[i].wrote { (0, i) } else if self.keys[i].put { (1, i) } else { (2, i) }
+            None => (0, 0)
+        }
+    }
+
+    /// The value and version of `key` as the transaction sees it: its own put (with the
+    /// version `PENDING`) or delete if it made one, else the snapshot's item.
+    fn get(inout self, key: List[u8]) -> Result[Option[Item], Error] uses io {
+        if !self.open { return Err(ended()) }
+        let (mine, i) = self.own(key)
+        if mine == 1 { return Ok(Some(Item(self.keys[i].value, PENDING))) }
+        if mine == 2 { return Ok(None) }
+        self.room(key)?
+        let got = self.snap.get(key)?
+        let v = match got {
+            Some(it) => it.version
+            None => 0
+        }
+        self.note(key, v)
+        Ok(got)
+    }
+
+    /// The version of `key` as the transaction sees it (0: absent; `PENDING`: its own put).
+    fn version(inout self, key: List[u8]) -> Result[u64, Error] uses io {
+        if !self.open { return Err(ended()) }
+        let (mine, i) = self.own(key)
+        if mine == 1 { return Ok(PENDING) }
+        if mine == 2 { return Ok(0) }
+        self.room(key)?
+        let v = self.snap.version(key)?
+        self.note(key, v)
+        Ok(v)
+    }
+
+    /// The entries `q` selects as the transaction sees them: the snapshot's, without the
+    /// keys it deleted and with its own puts (version `PENDING`), in the query's order and
+    /// up to its limit. The whole result is in memory, as for `Store.scan`.
+    fn scan(inout self, q: Query) -> Result[List[Entry], Error] uses io {
+        if !self.open { return Err(ended()) }
+        let mut out: List[Entry] = List.new()
+        if q.max == 0 { return Ok(out) }
+        // its own writes in the range, in key order
+        let mut mine: List[usize] = List.new()
+        for i in self.order {
+            if in_range(q, self.keys[i].key) { mine.push(i) }
+        }
+        // each of them can take one entry of the snapshot out of the result
+        let want = if q.max > NO_LIMIT - mine.len() { NO_LIMIT } else { q.max + mine.len() }
+        let asked = q.limit(want)
+        let mut hits: List[tree.Hit] = List.new()
+        if self.tracks() && self.keys.len() + self.scans.len() >= MAX_TXN_READS { return Err(invalid("a transaction has read more than 65536 keys and scans")) }
+        tree.walk(self.snap.src, self.snap.root, span(asked), inout hits)?
+        // the two lists, merged in the query's direction
+        let n = mine.len()
+        let mut a: usize = 0
+        let mut b: usize = 0
+        while out.len() < q.max && (a < hits.len() || b < n) {
+            // the next of each list: `side` 0 takes the snapshot's, 1 its own, 2 both (one key)
+            let w: usize = if b >= n { 0 } else if q.reverse { mine[n - 1 - b] } else { mine[b] }
+            let mut side: i32 = 0
+            if a >= hits.len() { side = 1 } else if b < n {
+                side = bytes.compare(self.keys[w].key, hits[a].key)
+                if q.reverse { side = 0 - side }
+                side = if side < 0 { 1 } else if side == 0 { 2 } else { 0 }
+            }
+            if side == 0 {
+                out.push(hit_entry(self.snap.src, hits[a])?)
+                a += 1
+                continue
+            }
+            // its own write, which also stands for the snapshot's entry of that key
+            if self.keys[w].put { out.push(Entry(self.keys[w].key, self.keys[w].value, PENDING)) }
+            b += 1
+            if side == 2 { a += 1 }
+        }
+        // remembered once the caller has the result: a scan that failed is not a read
+        if self.tracks() { self.scans.push(Ranged(asked, mark(hits))) }
+        Ok(out)
+    }
+
+    fn write_op(inout self, key: List[u8], put: bool, value: List[u8]) -> Result[bool, Error] {
+        if !self.open { return Err(ended()) }
+        if key.len() > MAX_KEY { return Err(invalid("a key is longer than 4096 bytes")) }
+        if value.len() > MAX_VALUE { return Err(invalid("a value is longer than 4 MiB")) }
+        let (mine, at) = self.own(key)
+        let before: usize = if mine == 0 { 0 } else { key.len() + self.keys[at].value.len() }
+        if mine == 0 && self.order.len() >= MAX_BATCH_OPS { return Err(invalid("a transaction writes more than 1024 keys")) }
+        if self.bytes - before + key.len() + value.len() > MAX_BATCH_BYTES { return Err(invalid("a transaction's keys and values are more than 16 MiB")) }
+        let i = self.touch(key)
+        if mine == 0 {
+            // into the list of written keys, in key order
+            let mut lo: usize = 0
+            let mut hi = self.order.len()
+            while lo < hi {
+                let mid = (lo + hi) / 2
+                if bytes.compare(self.keys[self.order[mid]].key, key) < 0 { lo = mid + 1 } else { hi = mid }
+            }
+            self.order.insert(lo, i)
+        }
+        self.bytes = self.bytes - before + key.len() + value.len()
+        self.keys[i].wrote = true
+        self.keys[i].put = put
+        self.keys[i].value = value
+        Ok(true)
+    }
+
+    /// Sets `key` to `value` in the transaction. Nothing reaches the store before `commit`.
+    /// `Invalid` when the key or the value is too long or the transaction would write more
+    /// than a batch may (1024 keys, 16 MiB); the transaction goes on without that write.
+    fn put(inout self, key: List[u8], value: List[u8]) -> Result[bool, Error] { self.write_op(key, true, value) }
+
+    /// Removes `key` in the transaction; a key that is not there is not an error.
+    fn delete(inout self, key: List[u8]) -> Result[bool, Error] { self.write_op(key, false, List.new()) }
+
+    /// The sequence of the state the transaction reads: the version of the last write
+    /// that was complete when it began.
+    fn sequence(self) -> u64 { self.snap.seq }
+
+    /// Applies the transaction's puts and deletes as one write, if what the isolation
+    /// level checks still holds (`Isolation`), and ends the transaction. The result is the
+    /// version its puts now have (the store's new sequence); for a transaction whose
+    /// writes change nothing, the current sequence, and for one without writes, which
+    /// checks nothing, the sequence of its snapshot.
+    ///
+    /// `Conflict(index, version)`: nothing was written, because a write that committed
+    /// after the transaction began changed something it depends on. `index` below the
+    /// number of keys the transaction touched is the place of that key in the order of
+    /// first touches, and `version` the version the key has now; a larger `index` is a
+    /// scan (the first scan has the number of touched keys) and `version` the store's
+    /// sequence. Begin again and repeat the work.
+    ///
+    /// The transaction has ended whatever the result: after an `Io` error the store says
+    /// whether it failed (`Failed` from the next write), as after a failed batch.
+    fn commit(inout self) -> Result[u64, Error] uses io, fs, clock {
+        if !self.open { return Err(ended()) }
+        self.open = false
+        if self.order.len() == 0 { return Ok(self.snap.seq) }
+        let check_reads = self.tracks()
+        let mut ops: List[Op] = List.new()
+        for t in self.keys {
+            let mut expect = Any
+            if check_reads {
+                if t.read { expect = Version(t.seen) }
+            } else if t.wrote {
+                expect = Version(self.snap.version(t.key)?)
+            }
+            if t.wrote {
+                ops.push(Op(t.key, if t.put { Put(t.value) } else { Delete }, expect))
+            } else {
+                ops.push(Op(t.key, Check, expect))
+            }
+        }
+        Ok(run(self.st, ops, self.scans)?.seq)
+    }
+
+    /// Ends the transaction without writing anything. Every later call on it but
+    /// `rollback` and `sequence` returns `Invalid`.
+    fn rollback(inout self) { self.open = false }
 }
 
 // ---- the writer
@@ -971,7 +1254,7 @@ fn close_now(st: Store, inout w: Writer) -> Result[bool, Error] uses io, fs, clo
     r
 }
 
-fn commit(st: Store, inout w: Writer, ops: List[Op]) -> Result[Step, Error] uses io, fs, clock {
+fn commit(st: Store, inout w: Writer, ops: List[Op], guards: List[Ranged]) -> Result[Step, Error] uses io, fs, clock {
     let tip = st.tip.get()
     let m = tip.meta
     if !m.open { return Err(Closed) }
@@ -1007,6 +1290,12 @@ fn commit(st: Store, inout w: Writer, ops: List[Op]) -> Result[Step, Error] uses
             }
             Check => {}
         }
+    }
+    // a transaction's scans: the same keys and versions as when it read them
+    for i in 0..guards.len() {
+        let mut hits: List[tree.Hit] = List.new()
+        tree.walk(src, m.root, span(guards[i].q), inout hits)?
+        if mark(hits) != guards[i].sum { return Ok(Refused(ops.len() + i, m.seq, tip.written)) }
     }
     if changes == 0 { return Ok(Wrote(m.seq, 0, tip.written)) }
     let seq = m.seq + 1

@@ -1,0 +1,278 @@
+//! Transactions at the same time, on tasks and on threads of their own. Nothing here is
+//! interleaved by the test: every transaction that loses begins again, and the rules that
+//! a level promises must hold at the end and in every snapshot taken meanwhile.
+//!
+//! - Transfers (`Serializable`): four workers move amounts between eight accounts that
+//!   hold 1000 each. No account goes below zero and the sum stays 8000.
+//! - On call (`Serializable`, a write skew if reads were not checked): six workers each
+//!   take themselves off the list if the scan shows at least two on it. One stays.
+//! - A queue (`Serializable`, a phantom if scans were not checked): four workers each add
+//!   60 items after the last one they see. The numbers 1..240 are all there, once.
+//! - A counter (`SnapshotIsolation`, the lost update): four workers add one 100 times.
+//! Two readers take snapshots while this runs and check the same rules in each.
+
+import std.atomic
+import std.bytes
+import std.fs
+import std.task
+import std.time
+import kv
+import kv.tests.util as util
+
+const ACCOUNTS: u64 = 8
+const STAFF: u64 = 6
+
+fn named(p: str, n: u64, width: usize) -> List[u8] {
+    let mut k = p.bytes()
+    k.extend(util.key(n, width))
+    k
+}
+
+fn tnum(inout t: kv.Txn, k: List[u8]) -> Result[u64, kv.Error] uses io {
+    match t.get(k)? {
+        Some(it) => Ok(bytes.parse_u64(it.value).unwrap())
+        None => Ok(0)
+    }
+}
+
+/// The number at the end of a key made by `named`.
+fn number(k: List[u8], skip: usize) -> u64 {
+    bytes.parse_u64(k.slice(skip, k.len())).unwrap()
+}
+
+/// 1 when the result of a commit is anything but `Ok` or `Conflict`.
+fn odd(r: Result[u64, kv.Error]) -> u64 uses io {
+    match r {
+        Ok(_) => 0
+        Err(kv.Conflict(_, _)) => 0
+        Err(e) => {
+            print(e)
+            1
+        }
+    }
+}
+
+/// 120 transfers; the number of things that went wrong.
+fn transfers(st: kv.Store, seed: u64) -> u64 uses io, fs, clock {
+    let mut r = util.rng(seed)
+    let mut wrong: u64 = 0
+    let mut done = 0
+    while done < 120 {
+        let from = r.below(ACCOUNTS)
+        let to = (from + 1 + r.below(ACCOUNTS - 1)) % ACCOUNTS
+        let amount = 1 + r.below(400)
+        while true {
+            let mut t = st.begin().unwrap()
+            let a = tnum(inout t, named("acct/", from, 2)).unwrap()
+            let b = tnum(inout t, named("acct/", to, 2)).unwrap()
+            if a < amount {
+                // not enough: nothing to write, and a commit without writes checks nothing
+                t.rollback()
+                break
+            }
+            let p1 = t.put(named("acct/", from, 2), bytes.from_u64(a - amount)).unwrap()
+            let p2 = t.put(named("acct/", to, 2), bytes.from_u64(b + amount)).unwrap()
+            let res = t.commit()
+            wrong += odd(res)
+            if res.is_ok() { break }
+        }
+        done += 1
+    }
+    wrong
+}
+
+/// Takes `me` off the list when at least two are on it; the number of things that went wrong.
+fn off_call(st: kv.Store, me: u64) -> u64 uses io, fs, clock {
+    let mut wrong: u64 = 0
+    while true {
+        let mut t = st.begin().unwrap()
+        let on = t.scan(kv.prefix("oncall/".bytes())).unwrap()
+        if on.len() < 2 {
+            t.rollback()
+            break
+        }
+        let d = t.delete(named("oncall/", me, 2)).unwrap()
+        let res = t.commit()
+        wrong += odd(res)
+        if res.is_ok() { break }
+    }
+    wrong
+}
+
+/// Adds 60 items, each after the last one in the queue; the number of things that went wrong.
+fn enqueue(st: kv.Store, me: u64) -> u64 uses io, fs, clock {
+    let mut wrong: u64 = 0
+    for i in 0..60 {
+        while true {
+            let mut t = st.begin().unwrap()
+            let last = t.scan(kv.prefix("queue/".bytes()).reversed().limit(1)).unwrap()
+            let next: u64 = if last.len() == 0 { 1 } else { number(last[0].key, 7) + 1 }
+            let mut v = bytes.from_u64(me)
+            v.push(58)
+            v.extend(bytes.from_u64(i as u64))
+            let p = t.put(named("queue/", next, 4), v).unwrap()
+            // the transaction sees its own item as the last one
+            let mine = t.scan(kv.prefix("queue/".bytes()).reversed().limit(1)).unwrap()
+            if mine.len() != 1 || mine[0].version != kv.PENDING || number(mine[0].key, 7) != next { wrong += 1 }
+            let res = t.commit()
+            wrong += odd(res)
+            if res.is_ok() { break }
+        }
+    }
+    wrong
+}
+
+/// Adds one to the counter 100 times; the number of things that went wrong.
+fn count(st: kv.Store) -> u64 uses io, fs, clock {
+    let mut wrong: u64 = 0
+    let mut done = 0
+    while done < 100 {
+        let mut t = st.begin_with(kv.SnapshotIsolation).unwrap()
+        let n = tnum(inout t, "counter".bytes()).unwrap()
+        let p = t.put("counter".bytes(), bytes.from_u64(n + 1)).unwrap()
+        let res = t.commit()
+        wrong += odd(res)
+        if res.is_ok() { done += 1 }
+    }
+    wrong
+}
+
+/// The rules, in one snapshot; the number that do not hold.
+fn rules(snap: kv.Snapshot) -> u64 uses io {
+    let mut broken: u64 = 0
+    let accounts = snap.scan(kv.prefix("acct/".bytes())).unwrap()
+    let mut sum: u64 = 0
+    for e in accounts { sum += bytes.parse_u64(e.value).unwrap() }
+    if (accounts.len() as u64) != ACCOUNTS || sum != 1000 * ACCOUNTS { broken += 1 }
+    if snap.scan(kv.prefix("oncall/".bytes())).unwrap().len() < 1 { broken += 1 }
+    let queue = snap.scan(kv.prefix("queue/".bytes())).unwrap()
+    let mut at: u64 = 0
+    for e in queue {
+        at += 1
+        if number(e.key, 7) != at { broken += 1 }
+    }
+    broken
+}
+
+/// Checks the rules in snapshots until `stop` is set; the number of times one was broken.
+fn reader(st: kv.Store, stop: atomic.Atomic, reads: atomic.Atomic) -> u64 uses io {
+    let mut broken: u64 = 0
+    while stop.load(atomic.SeqCst) == 0 {
+        broken += rules(st.snapshot().unwrap())
+        // a transaction that only reads sees one state too
+        let mut t = st.begin().unwrap()
+        let mut sum: u64 = 0
+        for a in 0..ACCOUNTS { sum += tnum(inout t, named("acct/", a, 2)).unwrap() }
+        if sum != 1000 * ACCOUNTS { broken += 1 }
+        t.rollback()
+        let c = reads.add(1, atomic.SeqCst)
+    }
+    broken
+}
+
+fn main() uses io, fs, clock, threads {
+    let dir = util.fresh("txn-concurrent")
+    let mut o = kv.options()
+    o.sync = kv.Never
+    o.node_bytes = 512
+    o.cache_bytes = 32768
+    o.compact_min_bytes = 60000
+    let st = kv.open(dir, o).unwrap()
+    let mut first = kv.batch()
+    for a in 0..ACCOUNTS { first.put(named("acct/", a, 2), "1000".bytes()) }
+    for s in 0..STAFF { first.put(named("oncall/", s, 2), "on".bytes()) }
+    let v = st.write(first).unwrap()
+    let stop = atomic.new(0)
+    let reads = atomic.new(0)
+
+    let mut readers: List[Task[u64]] = List.new()
+    for i in 0..2 {
+        let s = st
+        let flag = stop
+        let n = reads
+        if i == 0 {
+            readers.push(spawn(|| -> u64 { reader(s, flag, n) }))
+        } else {
+            readers.push(task.spawn_thread(|| -> u64 { reader(s, flag, n) }))
+        }
+    }
+    let mut workers: List[Task[u64]] = List.new()
+    for i in 0..4 {
+        let s = st
+        let seed = (i as u64) + 11
+        if i < 2 {
+            workers.push(spawn(|| -> u64 { transfers(s, seed) }))
+        } else {
+            workers.push(task.spawn_thread(|| -> u64 { transfers(s, seed) }))
+        }
+    }
+    for i in 0..STAFF {
+        let s = st
+        let me = i
+        if i % 2 == 0 {
+            workers.push(spawn(|| -> u64 { off_call(s, me) }))
+        } else {
+            workers.push(task.spawn_thread(|| -> u64 { off_call(s, me) }))
+        }
+    }
+    for i in 0..4 {
+        let s = st
+        let me = i as u64
+        if i < 2 {
+            workers.push(spawn(|| -> u64 { enqueue(s, me) }))
+        } else {
+            workers.push(task.spawn_thread(|| -> u64 { enqueue(s, me) }))
+        }
+    }
+    for i in 0..4 {
+        let s = st
+        if i < 2 {
+            workers.push(spawn(|| -> u64 { count(s) }))
+        } else {
+            workers.push(task.spawn_thread(|| -> u64 { count(s) }))
+        }
+    }
+    let mut wrong: u64 = 0
+    for t in workers { wrong += t.join() }
+    let seen = reads.load(atomic.SeqCst)
+    while reads.load(atomic.SeqCst) < seen + 4 { time.sleep_ms(1) }
+    stop.store(1, atomic.SeqCst)
+    let mut broken: u64 = 0
+    for t in readers { broken += t.join() }
+
+    print("commits that failed with anything but Conflict, and other surprises: {wrong}")
+    print("rules broken in the readers' snapshots: {broken}")
+    print("the readers read: {reads.load(atomic.SeqCst) > 0}")
+    let accounts = st.scan(kv.prefix("acct/".bytes())).unwrap()
+    let mut sum: u64 = 0
+    for e in accounts { sum += bytes.parse_u64(e.value).unwrap() }
+    print("transfers: {accounts.len()} accounts hold {sum}")
+    let on = st.scan(kv.prefix("oncall/".bytes())).unwrap()
+    print("on call at the end: {on.len()}")
+    // the queue: 1..240, and each worker's items in the order it added them
+    let queue = st.scan(kv.prefix("queue/".bytes())).unwrap()
+    let mut dense = true
+    let mut ordered = true
+    let mut next: List[u64] = List.new()
+    for i in 0..4 { next.push(0) }
+    let mut at: u64 = 0
+    for e in queue {
+        at += 1
+        if number(e.key, 7) != at { dense = false }
+        let who = (e.value[0] - 48) as usize
+        let n = bytes.parse_u64(e.value.slice(2, e.value.len())).unwrap()
+        if who >= 4 || n != next[who] { ordered = false } else { next[who] = n + 1 }
+    }
+    print("queue: {queue.len()} items, numbered 1..{at} without a gap: {dense}, each worker's in its order: {ordered}")
+    let counter = st.get("counter".bytes()).unwrap().unwrap()
+    print("the counter after 4 x 100 increments: {util.text(counter.value)}")
+    print("the rules in the final state: {rules(st.snapshot().unwrap()) == 0}")
+    let stats = st.stats().unwrap()
+    print("entries: {stats.entries}, failed compactions: {stats.compact_errors}")
+    print("check: {st.check().is_ok()}")
+    st.close().unwrap()
+    let again = kv.open(dir, o).unwrap()
+    print("after a reopen: {again.len().unwrap()} entries, the rules hold: {rules(again.snapshot().unwrap()) == 0}, check {again.check().is_ok()}")
+    again.close().unwrap()
+    let gone = fs.remove_all(dir)
+}

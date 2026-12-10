@@ -1,0 +1,16 @@
+txn-model-few-keys: 2314 transactions, 2148 gets, 1174 scans and 2421 writes in them, 1349 writes past them
+  Serializable: 312 committed, 172 conflicts; SnapshotIsolation: 377 committed (100 of them with reads that no longer held), 125 conflicts
+  without writes: 990; rolled back: 338; 93 full comparisons, 228 compactions, 6 reopens; at the end 20 entries, sequence 1953
+  wrong: 0
+txn-model-small-nodes: 2263 transactions, 2141 gets, 1102 scans and 2506 writes in them, 1404 writes past them
+  Serializable: 379 committed, 92 conflicts; SnapshotIsolation: 489 committed (70 of them with reads that no longer held), 21 conflicts
+  without writes: 938; rolled back: 344; 102 full comparisons, 252 compactions, 8 reopens; at the end 227 entries, sequence 2141
+  wrong: 0
+txn-model-default: 1481 transactions, 1523 gets, 778 scans and 1609 writes in them, 918 writes past them
+  Serializable: 276 committed, 54 conflicts; SnapshotIsolation: 317 committed (47 of them with reads that no longer held), 4 conflicts
+  without writes: 597; rolled back: 231; 64 full comparisons, 155 compactions, 3 reopens; at the end 1023 entries, sequence 1332
+  wrong: 0
+txn-model-always: 579 transactions, 603 gets, 284 scans and 564 writes in them, 315 writes past them
+  Serializable: 77 committed, 23 conflicts; SnapshotIsolation: 133 committed (35 of them with reads that no longer held), 13 conflicts
+  without writes: 231; rolled back: 102; 19 full comparisons, 57 compactions, 2 reopens; at the end 40 entries, sequence 491
+  wrong: 0
