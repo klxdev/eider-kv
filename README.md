@@ -542,3 +542,7 @@ The modules: `kv.ei` (the API, the writer, recovery, compaction, transactions), 
 ## Versions
 
 `VERSION` and `eider.toml` hold this package's version (semver). Before 1.0 its MAJOR.MINOR follows the Eider toolchain it goes with (`eider = "0.10"`) and its PATCH is its own; CHANGELOG.md lists the releases. A release is tagged `v<version>`, which is what `version = "..."` in a dependent's `eider.toml` resolves to. The file format has its own version number in the header (1); a later release that changes the format will say so in the changelog.
+
+## Licence
+
+Copyright 2026 klxdev. Licensed under the [Apache License, Version 2.0](LICENSE).
